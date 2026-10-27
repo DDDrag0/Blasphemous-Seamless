@@ -23,6 +23,23 @@ namespace Blasphemous.Multiplayer.Client.Players
         /// </summary>
         private bool deathStatusApplied = false;
 
+        /// <summary>
+        /// True while the LAST animation byte received from the peer is one of the deaths.
+        ///
+        /// It is the arming condition of the death pose, and without it the two sides of this class
+        /// fight each other (T10). <see cref="CurrentAnimation"/> correctly lifts the avatar when a
+        /// non-death byte arrives (<c>SetDeathStatus(false)</c> + IS_DEAD=false), but <c>Update</c>
+        /// re-applies the pose from the Animator alone: right after <c>Play</c> the Animator still
+        /// reports the death state it was frozen on (normalizedTime >= 0.95), so the avatar is put
+        /// back down within the same frame and the clip that was just started never shows. Measured
+        /// in the log as 703 identical lines "vivo in piedi ... byte 14=Crouch Up · IsDeathAnimation
+        /// =false" on the same avatar: the state was down again before EVERY arrival, which is what
+        /// re-arming from the Animator alone produces. This latch makes the pose re-armable ONLY by
+        /// a death byte, which is the honest definition: the corpse is the peer's death, not an
+        /// inference from our own frozen Animator.
+        /// </summary>
+        private bool deathAnimationReceived = false;
+
         private SpriteRenderer CharacterRenderer { get; set; }
         private Animator CharacterAnim { get; set; }
 
@@ -441,6 +458,13 @@ namespace Blasphemous.Multiplayer.Client.Players
                 // the avatar after respawn (SendAllLocationData sends animation 0 = Idle).
                 bool isDeathAnimation = PlayerStatus.IsDeathAnimation(value);
 
+                // T10: the pose is armed by the BYTE, not by what our own Animator still shows. Every
+                // arrival re-states the truth about the peer: a death byte arms the corpse, anything
+                // else disarms it, so Update below cannot put back down an avatar that was just
+                // lifted. "penitent_getting_up" (byte 26) and "Crouch Up" (14) are both non-death
+                // bytes and therefore disarm it, which is exactly the moment the avatar must stand.
+                deathAnimationReceived = isDeathAnimation;
+
                 // The life-proof check uses deathStatusApplied, not playerDead: playerDead oscillates
                 // every frame while the avatar is on the ground, so the check would depend on the
                 // packet's arrival frame.
@@ -643,7 +667,15 @@ namespace Blasphemous.Multiplayer.Client.Players
         private void Update()
         {
             AnimatorStateInfo state = CharacterAnim.GetCurrentAnimatorStateInfo(0);
-            if (!playerDead && state.normalizedTime >= 0.95f && (state.IsName("Death") || state.IsName("Death Spike") || state.IsName("Death Fall") || state.IsName("Grounding Over")))
+
+            // T10 - THE GATE IS deathAnimationReceived, and it is the whole fix.
+            // This block is what freezes the avatar on the final pose (Animator off, like the local
+            // Penitent whose animator stops) once the death clip has played out. Reading the Animator
+            // ALONE made it re-arm itself against the setter: Play() does not change the reported
+            // state until the end of the frame, so on the frame after a lift the state was still the
+            // death one at normalizedTime >= 0.95 and the corpse came back down - forever, once per
+            // animation received. A death byte is the only thing that may arm this.
+            if (deathAnimationReceived && !playerDead && state.normalizedTime >= 0.95f && (state.IsName("Death") || state.IsName("Death Spike") || state.IsName("Death Fall") || state.IsName("Grounding Over")))
             {
                 SetDeathStatus(true);
                 playerDead = true;
