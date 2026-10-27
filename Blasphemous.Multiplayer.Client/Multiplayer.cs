@@ -79,6 +79,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // Life marker: subscribes to the two public static delegates of PenitentDamageArea, no patch.
         PenitentLifeMarker.Arm();
 
+        // T3b marker: same delegate, second reader - the visibility of the enemy that caused the
+        // hit, at the instant the hit is applied. No patch, no behaviour.
+        EnemyDamageSpriteMarker.Arm();
+
         // Steam lobby: reads the command line and registers lobby callbacks; retried from Tick if Steam
         // is not ready yet.
         SteamLobby.Arm();
@@ -107,6 +111,7 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         SteamLobby.LeaveLobby();
 
         PenitentLifeMarker.Disarm();
+        EnemyDamageSpriteMarker.Disarm();
 
         DeathCorpseFollow.Reset();
     }
