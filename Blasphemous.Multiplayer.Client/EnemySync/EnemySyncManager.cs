@@ -919,6 +919,8 @@ namespace Blasphemous.Multiplayer.Client
         /// <summary>
         /// One-line health summary, surfaced by the "multiplayer sync" command. Built so the two
         /// machines can be compared: tracked/spawn point counts must match.
+        /// The tail is the <c>[ProxyGuard]</c> rate-limit total (<c>proxyGuard: N ingressi,
+        /// M soppressi</c>): a suppressed line is counted here instead of being lost.
         /// </summary>
         public static string Describe()
         {
@@ -960,7 +962,7 @@ namespace Blasphemous.Multiplayer.Client
                 _damageApplied,
                 _killsSent,
                 _lifeWritesDropped,
-                warning);
+                warning) + " | " + AttackAreaProxyGuard.Summary();
         }
 
         /// <summary>Maps a damaged GameObject to its network handle. Used by the damage patch.</summary>
@@ -3030,6 +3032,18 @@ namespace Blasphemous.Multiplayer.Client
             }
 
             return string.Empty;
+        }
+
+        /// <summary>
+        /// The session clock, in the SAME format the lines of this file that already had one use
+        /// (<c>[EnemySync] t={Time.time:F1}</c>, <c>[Proprieta''] t={Time.time:F1}</c>): one
+        /// decimal, invariant separator, so two logs can be put side by side. It goes at the END of
+        /// the line, so the marker prefix and every field before it stay where they were (the
+        /// markers are checked byte by byte).
+        /// </summary>
+        private static string Tempo()
+        {
+            return Time.time.ToString("F1", CultureInfo.InvariantCulture);
         }
 
         private static bool IsRegistered(Enemy enemy)        {
@@ -5281,7 +5295,7 @@ namespace Blasphemous.Multiplayer.Client
                 ModLog.Info($"[Vita] scartata: nemico={FullId(id)} da={(IsHost ? "client" : "host")} " +
                             $"vitaRicevuta={received:F0} vitaLocale={local:F0} boss={isBoss} " +
                             $"mittente_owner={senderSaysOwner} io_simulavo={iWasSimulating} " +
-                            $"scarti={record.Count} · motivo={motivo}");
+                            $"scarti={record.Count} · motivo={motivo} · t={Tempo()}");
             }
             catch (Exception)
             {
@@ -6498,7 +6512,7 @@ namespace Blasphemous.Multiplayer.Client
             // the worst regression invisible - an exception fired before health was subtracted, so
             // every relayed blow dealt ZERO and nothing in the log said so. One line closes it.
             ModLog.Info($"[Danno] relay {IdOf(enemy)} amount={damageAmount:F0} type={damageType} " +
-                        $"elem={damageElement} flags={flags} vitaPrima={enemy.CurrentLife:F0}");
+                        $"elem={damageElement} flags={flags} vitaPrima={enemy.CurrentLife:F0} t={Tempo()}");
 
             Hit hit = new Hit
             {

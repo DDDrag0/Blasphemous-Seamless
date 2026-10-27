@@ -113,6 +113,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         PenitentLifeMarker.Disarm();
         EnemyDamageSpriteMarker.Disarm();
 
+        // The [ProxyGuard] total of the session goes in the tail of the log: the entries the new
+        // rate limit did NOT write are still counted, so a shorter log is not a lost measurement.
+        try { ModLog.Info("[ProxyGuard] " + AttackAreaProxyGuard.Summary()); } catch { }
+
         DeathCorpseFollow.Reset();
     }
 

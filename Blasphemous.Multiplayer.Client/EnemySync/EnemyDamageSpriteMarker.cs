@@ -36,8 +36,11 @@ namespace Blasphemous.Multiplayer.Client
     /// <code>
     /// [DannoSprite] nemico che ha colpito: da=MudCrawler classe=WaxCrawler sprite=True alpha=0.00
     ///               collider=True visibile=False attaccabile=True stanza=D02Z01S03 pos=(-328.0, 82.0)
-    ///               colpi=1 danno=28 elem=Contact su=locale
+    ///               colpi=1 danno=28 elem=Contact su=locale · t=247.6
     /// </code>
+    /// <c>t=</c> is the same session clock the lines that already had one use
+    /// (<c>[EnemySync] t={Time.time:F1}</c>): at the END, so the prefix and every field before it
+    /// stay where the byte check expects them.
     /// <c>sprite=</c> is <c>SpriteRenderer.enabled</c>, <c>alpha=</c> its colour alpha (the Swimmer
     /// family hides by FADE, not by <c>enabled</c>), <c>collider=</c> the enemy's damage-area
     /// collider, <c>visibile=</c> the conjunction the game does NOT make for us
@@ -133,7 +136,8 @@ namespace Blasphemous.Multiplayer.Client
                 {
                     _colpi.Clear();
                     ModLog.Info($"{Marker} contatori azzerati (oltre {MAX_COPPIE} coppie " +
-                                "nemico/stanza): le righe ripartono, non e' un cambio di misura");
+                                "nemico/stanza): le righe ripartono, non e' un cambio di misura · " +
+                                $"t={Tempo()}");
                 }
 
                 _colpi[chiave] = colpi;
@@ -150,7 +154,7 @@ namespace Blasphemous.Multiplayer.Client
                 ModLog.Info($"{Marker} {(prima ? "nemico che ha colpito" : "ancora lo stesso nemico")}: " +
                             $"da={Nome(nemico, colpo)} classe={(nemico == null ? "n/d" : nemico.GetType().Name)} " +
                             $"{StatoSprite(nemico)} stanza={stanza} pos={dove} colpi={colpi} " +
-                            $"danno={Danno(colpo)} elem={Elemento(colpo)} su={Lato(ferito)}");
+                            $"danno={Danno(colpo)} elem={Elemento(colpo)} su={Lato(ferito)} · t={Tempo()}");
             }
             catch (Exception e)
             {
@@ -328,6 +332,19 @@ namespace Blasphemous.Multiplayer.Client
         {
             return "(" + posizione.x.ToString("F1", CultureInfo.InvariantCulture) + ", " +
                          posizione.y.ToString("F1", CultureInfo.InvariantCulture) + ")";
+        }
+
+        /// <summary>
+        /// The session clock, in the SAME format the lines that already had one use -
+        /// <c>[EnemySync] t={Time.time:F1}</c>, <c>[Proprieta''] t={Time.time:F1}</c>: one decimal,
+        /// invariant separator. It goes at the END of the line, so the marker prefix and every field
+        /// before it stay where they were (the markers are checked byte by byte). Without it the tail
+        /// of a session was clockless: in G2 the last <c>t=</c> was at line 2943 and the fall, the
+        /// final hit and the death all came after it.
+        /// </summary>
+        private static string Tempo()
+        {
+            return Time.time.ToString("F1", CultureInfo.InvariantCulture);
         }
 
         private static void Fallita(string cosa, Exception e)

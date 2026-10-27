@@ -116,7 +116,7 @@ namespace Blasphemous.Multiplayer.Client
                     // No "before" for this hit: prefer a "?" to an invented value.
                     ModLog.Info($"{Marker} applicato · vitaPrima=? · vitaDopo={F0(after)} · perso=? · " +
                                 $"da={Name(hit)} · classe={ClassOf(hit)} · danno={F1(hit)} · " +
-                                $"tipo={TypeOf(hit)} · elem={ElementOf(hit)} · su={Side(damaged)}");
+                                $"tipo={TypeOf(hit)} · elem={ElementOf(hit)} · su={Side(damaged)} · t={Tempo()}");
                     return;
                 }
 
@@ -125,7 +125,7 @@ namespace Blasphemous.Multiplayer.Client
                 ModLog.Info($"{Marker} applicato · vitaPrima={F0(_before)} · vitaDopo={F0(after)} · " +
                             $"perso={F0(Math.Max(0f, _before - after))} · da={Name(hit)} · " +
                             $"classe={ClassOf(hit)} · danno={F1(hit)} · tipo={TypeOf(hit)} · " +
-                            $"elem={ElementOf(hit)} · su={Side(damaged)}");
+                            $"elem={ElementOf(hit)} · su={Side(damaged)} · t={Tempo()}");
             }
             catch (Exception e)
             {
@@ -239,6 +239,18 @@ namespace Blasphemous.Multiplayer.Client
         private static string F0(float value)
         {
             return value.ToString("F0", CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// The session clock, in the SAME format the lines that already had one use -
+        /// <c>[EnemySync] t={Time.time:F1}</c>, <c>[Proprieta''] t={Time.time:F1}</c>: one decimal,
+        /// invariant separator, so two logs can be put side by side. It goes at the END of the line,
+        /// so the marker prefix and every field before it stay where they were (the markers are
+        /// checked byte by byte).
+        /// </summary>
+        private static string Tempo()
+        {
+            return UnityEngine.Time.time.ToString("F1", CultureInfo.InvariantCulture);
         }
 
         private static void Fail(string what, Exception e)

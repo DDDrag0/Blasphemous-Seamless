@@ -181,7 +181,7 @@ namespace Blasphemous.Multiplayer.Client
                             $"danno={amount:F0} tipo={hit.DamageType} elem={hit.DamageElement} " +
                             $"bandiere={FlagsFrom(hit):X4} a={peerName} " +
                             $"nemicoPos={Pos(attacker.transform.position)} " +
-                            $"proxyPos={ProxyPosition()}");
+                            $"proxyPos={ProxyPosition()} t={Tempo()}");
             }
             catch (Exception e)
             {
@@ -452,7 +452,7 @@ namespace Blasphemous.Multiplayer.Client
                             $"enemy={(attacker != null ? attacker.name : "handle=" + handle.ToString("X8"))} " +
                             $"danno={amount:F0} tipo={type} elem={(DamageArea.DamageElement)damageElement} " +
                             $"vitaPrima={before:F0} vitaDopo={after:F0} " +
-                            $"perso={Math.Max(0f, before - after):F0}");
+                            $"perso={Math.Max(0f, before - after):F0} t={Tempo()}");
             }
             catch (Exception e)
             {
@@ -482,11 +482,22 @@ namespace Blasphemous.Multiplayer.Client
                     return;
 
                 _lastSkipLog = Time.time;
-                ModLog.Info($"{Marker} {verb}: {why}");
+                ModLog.Info($"{Marker} {verb}: {why} t={Tempo()}");
             }
             catch
             {
             }
+        }
+
+        /// <summary>
+        /// The session clock, in the SAME format the lines that already had one use -
+        /// <c>[EnemySync] t={Time.time:F1}</c>, <c>[Proprieta''] t={Time.time:F1}</c>: one decimal,
+        /// invariant separator. It goes at the END of the line, so the marker prefix and every field
+        /// before it stay where they were (the markers are checked byte by byte).
+        /// </summary>
+        private static string Tempo()
+        {
+            return Time.time.ToString("F1", CultureInfo.InvariantCulture);
         }
     }
 }
