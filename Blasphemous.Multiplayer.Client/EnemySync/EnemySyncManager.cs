@@ -822,6 +822,110 @@ namespace Blasphemous.Multiplayer.Client
         /// </summary>
         private static readonly Dictionary<string, float> _lastAnimChangeAt = new Dictionary<string, float>();
 
+        // ============================================================================================
+        // [Anim] — «UN SOLO SCRITTORE PER CORPO», APPLICATO ALL'ANIMAZIONE (③ LA RADICE)
+        //
+        // THE DEFECT, MEASURED. The animation of an enemy this machine does not simulate was
+        // RE-ASSERTED ON EVERY UPDATE PACKET. The guard that was supposed to stop it asked the
+        // ANIMATOR ("am I already in that state?") and the Animator does not answer that question
+        // while it is blending: `GetCurrentAnimatorStateInfo(0)` keeps reporting the state being LEFT
+        // for the whole transition, so every packet found "no, I am not there yet" and called
+        // `Animator.Play` again. Each of those calls CANCELS the blend and enters the state from the
+        // phase it is handed, so the clip never reached its end. Measured symptoms in the logs: the
+        // same tripletta (enemy, from→to) re-imposed on the same enemy - `animRepeat=1273` out of
+        // `animRestart=1440` = 88% (Drago, 499 samples) - and 1440 of 1569 `[EnemyAnim]` lines with
+        // `durata<0.10 s`, i.e. a state that lived less than two packets.
+        //
+        // THE RULE (the one thing this latch decides). A request is THE SAME TRANSITION ALREADY
+        // APPLIED - and is therefore NOT executed - iff both hold:
+        //
+        //   (1) the state the wire is asking for is the one we last imposed  (`latch.To == to`), AND
+        //   (2) the wire's playback position has NOT gone backwards (`normalizedTime` still growing).
+        //
+        // Why (2) is the discriminator and not a timer. `normalizedTime` only grows while a state is
+        // alive: it passes 1 and, on a looping clip, keeps going - 4.10, 5.86 and 22.76 have all been
+        // read out of the game's own logs. So a LOOP does not rewind it; a clip still in progress can
+        // only be further along than when we imposed it. A clip the owner has STARTED AGAIN, on the
+        // other hand, always rewinds: the state is entered from its beginning and the number falls
+        // back to ~0. That is the fact that separates "the same clip, still running" (skip: the
+        // puppet is already advancing it, which is the whole point - the GAME drives the clip, we
+        // only announce the transition) from "the same clip, played a second time" (execute).
+        //
+        // ⇒ THE THREE CASES THAT MUST KEEP WORKING, and where each one is decided:
+        //   ① an animation legitimately repeated (two attacks in a row): the two attacks cannot be
+        //      contiguous on the wire without the state in between being transmitted, so `latch.To`
+        //      is no longer the attack and (1) fails; and in the one case where they ARE contiguous
+        //      (the enemy re-enters the same state without an intermediate packet) the position
+        //      rewinds and (2) fails. Either way the second attack IS applied. This is also what the
+        //      botijera does in a real log: `1965195574 -> 1836700515` (descendingLoop →
+        //      attack_landing) nine times in one session, each preceded by its own full jump cycle -
+        //      nine legitimate landings, not nine restarts.
+        //   ② the same enemy changing clip: different `to`, (1) fails, applied at once.
+        //   ③ death and the release of the pause: death is a different `to` (applied), and the
+        //      release of the pause does not go through here at all - the branch that takes ownership
+        //      back calls ResumeEnemy and NEVER ApplyAnimation. The latch is dropped there anyway
+        //      (`_animLatch.Remove` in ReceiveEnemyUpdate), so a later loss of ownership re-asserts
+        //      the state unconditionally instead of trusting a decision taken before the handover.
+        //
+        // ⇒ THE WATCHDOG, because a latch that can never release is a mute puppet, which is worse
+        // than the defect. `ANIM_RESYNC_SECONDS` bounds how long an identical request may be dropped:
+        // after that it is re-imposed once and the line says so. It is a bound, not the rule - the
+        // rule is (1)+(2).
+        //
+        // NOT changed: the protocol (both facts are already in the packet), the pause, the life, the
+        // WALK/IDLE path (that one hands the decision to the controller through the bool and never
+        // restarted anything).
+        // ============================================================================================
+
+        /// <summary>
+        /// How far back the wire's playback position must go before it counts as the SAME CLIP
+        /// STARTED AGAIN rather than the same clip continuing. Small on purpose: a genuine restart
+        /// falls to ~0 from wherever it was, while normal jitter between two packets of a 20 Hz
+        /// stream is well under a tenth of a clip.
+        /// </summary>
+        private const float ANIM_PHASE_REWIND = 0.1f;
+
+        /// <summary>
+        /// The watchdog: the longest an identical request may be dropped before it is re-imposed
+        /// anyway. Longer than any transition blend measured in the logs (0.10 s) and longer than the
+        /// packet period (0.05 s), short enough that a wrong verdict shows as a pose held for half a
+        /// second - not as a puppet that never animates again.
+        /// </summary>
+        private const float ANIM_RESYNC_SECONDS = 0.5f;
+
+        /// <summary>Per-enemy rate limit of the [Anim] line: the dropped requests arrive at 20 Hz.</summary>
+        private const float ANIM_REPEAT_LOG_COOLDOWN = 2f;
+
+        /// <summary>
+        /// Session total of dropped repetitions. Zero says the latch never fired, which is a verdict
+        /// too: a defence never seen working is a defence nobody can trust.
+        /// </summary>
+        private static int _animRepeatsSkipped;
+
+        /// <summary>Session total of re-impositions the watchdog had to force. Zero says it was never needed.</summary>
+        private static int _animResyncs;
+
+        /// <summary>The last animation transition this machine imposed on a puppet, per enemy id.</summary>
+        private static readonly Dictionary<string, AnimLatch> _animLatch = new Dictionary<string, AnimLatch>();
+
+        /// <summary>
+        /// What the last imposed transition was, so the NEXT request can be compared with it instead
+        /// of being executed again (see the rule above).
+        /// <c>To</c> is the state the wire asked for; <c>From</c> is the state the Animator was showing
+        /// when it was imposed (so a blend still in flight is recognised); <c>Phase</c> is the
+        /// playback position AS IT ARRIVED - raw, never wrapped: on a looping clip it grows past 1,
+        /// and wrapping it here would make every loop look like a restart.
+        /// </summary>
+        private class AnimLatch
+        {
+            public int From;
+            public int To;
+            public float Phase;
+            public float At;
+            public int Skips;
+            public float LastLog;
+        }
+
         /// <summary>
         /// The gravity scale each frozen enemy had before this machine stopped its controller, so it
         /// can be given back exactly. Restoring a guessed 1 would be wrong: some enemies zero it
@@ -1898,6 +2002,9 @@ namespace Blasphemous.Multiplayer.Client
             _lastAnim.Clear();
             _appliedAnim.Clear();
             _appliedAnimPrev.Clear();
+            // The latch describes a transition imposed on a puppet of the scene being UNLOADED: the
+            // next scene's enemies are different objects and must be re-asserted from scratch.
+            _animLatch.Clear();
             _lastAnimSample.Clear();
             _lastAnimChangeAt.Clear();
             _treeStateLogged.Clear();
@@ -5211,6 +5318,10 @@ namespace Blasphemous.Multiplayer.Client
             _lastSent.Remove(id);
             _remoteTargets.Remove(id);
 
+            // The latch goes with the enemy: a respawn is a NEW body and must be able to be forced
+            // into its state without being compared to a transition imposed on the one that died.
+            _animLatch.Remove(id);
+
             // Pruning shifts every index after the one removed, and the index WAS the wire handle -
             // so this is not a tidy-up. The fingerprint is refreshed so the divergence is at least
             // reported.
@@ -5467,6 +5578,16 @@ namespace Blasphemous.Multiplayer.Client
                     // to whoever takes it.
                     ForgetBossLifeAlignment(claimState);
                 }
+
+                // ③ LA RADICE — THE HANDOVER, case ③ of the latch's three. This machine now runs the
+                // real AI, so the animation comes from the game itself and the gate above is not
+                // walked any more. The latch is dropped anyway: it describes a transition imposed
+                // while this body was a puppet, and if ownership comes back the first state must be
+                // re-asserted instead of being compared with a decision taken before the handover.
+                // (`claimedId` is the id the handle resolved to; when the lookup failed there is no
+                // latch to drop and nothing to guess.)
+                if (claimedId != null)
+                    _animLatch.Remove(claimedId);
 
                 ResumeEnemy(enemy);
             }
@@ -5889,17 +6010,72 @@ namespace Blasphemous.Multiplayer.Client
             if (animator == null || animator.runtimeAnimatorController == null)
                 return;
 
-            if (animator.GetCurrentAnimatorStateInfo(0).shortNameHash == stateHash)
+            // Read ONCE: it is both the "am I already there" answer and the `From` of the latch. The
+            // animator's own answer is not enough on its own - while a blend runs it still reports
+            // the state being LEFT - which is exactly why the latch below exists.
+            int current = animator.GetCurrentAnimatorStateInfo(0).shortNameHash;
+
+            if (current == stateHash)
                 return; // Already in that state; replaying it would restart the clip constantly.
+
+            string id = IdOf(enemy);
+            bool tracked = id.Length > 0;
+
+            AnimLatch latch = null;
+            if (tracked)
+                _animLatch.TryGetValue(id, out latch);
+
+            // ========================================================================================
+            // ③ LA RADICE — IS THIS THE SAME TRANSITION, STILL IN FLIGHT? (the rule is written above,
+            // next to the latch, with the three cases that must keep working)
+            //
+            // The request is NOT executed when it asks for the state we already imposed and the wire's
+            // position has not rewound: the puppet is already on its way there and advancing the clip
+            // by itself. Executing it here is what cut the clip - `Play` cancels the blend and enters
+            // the state again from the phase it is handed, twenty times a second.
+            //
+            // The watchdog releases the latch after ANIM_RESYNC_SECONDS, so a verdict that stops being
+            // true can never leave the puppet frozen in a pose: it is re-imposed once and the line
+            // says so.
+            // ========================================================================================
+            if (tracked && latch != null && latch.To == stateHash &&
+                !AnimationPhaseRewound(latch.Phase, normalizedTime))
+            {
+                if (Time.time - latch.At < ANIM_RESYNC_SECONDS)
+                {
+                    NoteAnimationRepeatSkipped(enemy, id, latch, stateHash, current, normalizedTime);
+                    return;
+                }
+
+                NoteAnimationResync(enemy, id, latch, current);
+            }
+
+            // Armed BEFORE handing the state over, with what we are about to impose: `From` is what
+            // the Animator shows right now (so the next packet recognises a pending blend) and `Phase`
+            // is the wire's position as it arrived, raw.
+            if (tracked)
+            {
+                if (latch == null)
+                {
+                    latch = new AnimLatch();
+                    _animLatch[id] = latch;
+                }
+
+                latch.From = current;
+                latch.To = stateHash;
+                latch.Phase = normalizedTime;
+                latch.At = Time.time;
+                latch.Skips = 0;
+            }
 
             // Remembered so the animation log does not mistake our own forcing for a local change,
             // which is what turned one transition into hundreds of them in the peer's log.
-            _appliedAnim[IdOf(enemy)] = stateHash;
+            _appliedAnim[id] = stateHash;
 
             // The pair (state the Animator showed BEFORE this call, state we are imposing). Read
             // before the Animator can evaluate, so it describes the transition we caused - see the
             // echo check in LogAnimationChanges.
-            _appliedAnimPrev[IdOf(enemy)] = animator.GetCurrentAnimatorStateInfo(0).shortNameHash;
+            _appliedAnimPrev[id] = current;
 
             if (stateHash == ANIM_STATE_WALK || stateHash == ANIM_STATE_IDLE)
             {
@@ -5916,6 +6092,85 @@ namespace Blasphemous.Multiplayer.Client
             // beginning. That was the second half of the sliding.
             float time = normalizedTime - Mathf.Floor(normalizedTime);
             animator.Play(stateHash, 0, time);
+        }
+
+        /// <summary>
+        /// True when the wire's playback position went BACKWARDS, which is the one fact that proves the
+        /// owner has started the SAME clip again - and therefore the one fact that makes a repeated
+        /// request a NEW transition instead of one still in flight.
+        ///
+        /// The comparison is on the RAW value, never on the wrapped one. On a looping clip
+        /// <c>normalizedTime</c> keeps growing past 1 (4.10, 5.86 and 22.76 have all been read out of
+        /// the game's own logs), so a loop does NOT rewind it: wrapping it first would turn every loop
+        /// of the descending cycle into a "restart" and re-impose the state on every lap. A clip
+        /// entered again from its beginning, on the other hand, drops back to ~0 whatever the previous
+        /// value was - which is exactly the case that must be applied.
+        /// </summary>
+        private static bool AnimationPhaseRewound(float applied, float incoming)
+        {
+            return incoming < applied - ANIM_PHASE_REWIND;
+        }
+
+        /// <summary>
+        /// Writes the [Anim] marker for a repetition that was NOT applied: it names the enemy, the
+        /// pair from→to, the phase that came and the one we imposed. Rate-limited per enemy because
+        /// the dropped requests arrive at the packet rate (20 Hz), and the count travels with the line
+        /// so a burst reads as one number instead of twenty lines. Never throws: a diagnostic must not
+        /// cancel the packet, which also carries position, life and facing.
+        /// </summary>
+        private static void NoteAnimationRepeatSkipped(Enemy enemy, string id, AnimLatch latch,
+                                                       int wanted, int animatorState, float phase)
+        {
+            _animRepeatsSkipped++;
+            latch.Skips++;
+
+            try
+            {
+                if (latch.Skips > 1 && Time.time - latch.LastLog < ANIM_REPEAT_LOG_COOLDOWN)
+                    return;
+
+                latch.LastLog = Time.time;
+
+                Vector3 p = enemy == null || enemy.transform == null
+                    ? Vector3.zero
+                    : enemy.transform.position;
+
+                ModLog.Info($"[Anim] ripetizione saltata: nemico={ShortId(id)} " +
+                            $"da→a={latch.From}→{wanted} pos=({p.x:F1},{p.y:F1}) " +
+                            $"fase={phase:F2} imposta={latch.Phase:F2} animatore={animatorState} " +
+                            $"saltate={latch.Skips} totale={_animRepeatsSkipped} · t={Tempo()}");
+            }
+            catch (Exception)
+            {
+                // A marker must never stop the receive: here we lose a line, not the transition.
+            }
+        }
+
+        /// <summary>
+        /// Writes the [Anim] line for the WATCHDOG: the identical request was re-imposed anyway because
+        /// it had been dropped for longer than ANIM_RESYNC_SECONDS. It exists so "the latch held" and
+        /// "the latch was silently hiding a puppet that could no longer move" do not look the same.
+        /// </summary>
+        private static void NoteAnimationResync(Enemy enemy, string id, AnimLatch latch, int animatorState)
+        {
+            _animResyncs++;
+
+            try
+            {
+                Vector3 p = enemy == null || enemy.transform == null
+                    ? Vector3.zero
+                    : enemy.transform.position;
+
+                ModLog.Info($"[Anim] riasserita: nemico={ShortId(id)} stato={latch.To} " +
+                            $"dopo={(Time.time - latch.At):F2}s pos=({p.x:F1},{p.y:F1}) " +
+                            $"animatore={animatorState} saltate={latch.Skips} " +
+                            $"riasserzioni={_animResyncs} · il puppet non ci era arrivato, riallineato · " +
+                            $"t={Tempo()}");
+            }
+            catch (Exception)
+            {
+                // Same rule as every other marker in this file.
+            }
         }
 
         private static Animator AnimatorOf(Enemy enemy)
