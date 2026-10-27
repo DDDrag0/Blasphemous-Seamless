@@ -739,6 +739,13 @@ namespace Blasphemous.Multiplayer.Client
         private static readonly HashSet<string> _bossFollowSkipLogged = new HashSet<string>();
 
         /// <summary>
+        /// Enemies whose [Sprite] marker has already reported what the announcement found here, once
+        /// per visit. Three to five announcements arrive for the same enemy, and the point of the
+        /// marker is one readable line per enemy, not a flood.
+        /// </summary>
+        private static readonly HashSet<string> _birthRevealLogged = new HashSet<string>();
+
+        /// <summary>
         /// Deaths announced while this machine was in another scene, or before the enemy existed here.
         /// Applied at registration time instead, when the death has to be enforced.
         /// </summary>
@@ -1905,6 +1912,7 @@ namespace Blasphemous.Multiplayer.Client
             // [Insegue] marker is deduplicated per id.
             _sceneVisit++;
             _bossFollowSkipLogged.Clear();
+            _birthRevealLogged.Clear();
             _hiddenBossCorpses.Clear();
             _deathPendingSince.Clear();
             _puppetEnemies.Clear();
@@ -3307,6 +3315,10 @@ namespace Blasphemous.Multiplayer.Client
         /// The generic branch is the fallback for families that really do use SetActive. The id is
         /// dropped from <c>_pendingDeaths</c>: a spawn point already marked consumed must not keep
         /// suppressing an enemy just put back in play.
+        ///
+        /// A family that is NEITHER (the Swimmer / Dirt Diver: never a WaxCrawler, always active) ends
+        /// in the third branch, where nothing is revealed - which is why the outcome is passed to
+        /// <c>LogBirthReveal</c> instead of staying invisible in the log.
         /// </summary>
         private static void ReceiveBirth(string id)
         {
@@ -3319,15 +3331,29 @@ namespace Blasphemous.Multiplayer.Client
             if (enemy == null || enemy.gameObject == null)
                 return;
 
+            // What the receive path managed to do here: the [Sprite] marker reports it, so the next
+            // session can tell "the announcement revealed it" from "the announcement found nothing".
+            bool revealed;
+
             if (enemy is WaxCrawler crawler && crawler.Behaviour != null)
             {
                 crawler.Behaviour.Rise();
+                revealed = true;
             }
             else if (!enemy.gameObject.activeSelf)
             {
                 enemy.gameObject.SetActive(true);
                 enemy.Stats.Life.Current = enemy.Stats.Life.Base;
                 enemy.Status.Dead = false;
+                revealed = true;
+            }
+            else
+            {
+                // NOTHING HAPPENED, AND UNTIL NOW THE LOG SAID NOTHING. The announcement arrived and
+                // found no road to reveal this family here: not a WaxCrawler (the only branch that
+                // calls the game's own Rise()), and the object is already active, so SetActive is a
+                // no-op. The Dirt Diver (Swimmer family) is exactly this case.
+                revealed = false;
             }
 
             EnemyState state;
@@ -3335,6 +3361,47 @@ namespace Blasphemous.Multiplayer.Client
                 state.WasReal = true;
 
             ModLog.Info($"[Nascita] {FullId(id)} rivelato dal peer");
+
+            LogBirthReveal(id, enemy, revealed);
+        }
+
+        /// <summary>
+        /// Reports, once per enemy per scene, what an announcement FOUND on this machine: whether the
+        /// receive path revealed anything, and the state of the two things the game uses to hide this
+        /// family - <c>SpriteRenderer.enabled</c> (the WaxCrawler family: <c>WaxCrawlerBehaviour.OnStart</c>
+        /// turns it off and <c>Rise()</c> turns it back on) and the sprite's ALPHA (the Swimmer family:
+        /// <c>SwimmerAnimatorInyector.SpriteVisible</c> is a DOFade, so its <c>enabled</c> stays true
+        /// while the enemy is invisible).
+        ///
+        /// READ-ONLY: no state is written, no game method is called. This is the measurement T3 was
+        /// missing - the logs had no line saying "the enemy is alive and its sprite is not there", so
+        /// the invisibility of an announced enemy could not be certified from a session, only deduced.
+        /// </summary>
+        private static void LogBirthReveal(string id, Enemy enemy, bool revealed)
+        {
+            if (!_birthRevealLogged.Add(id))
+                return;
+
+            SpriteRenderer sprite = enemy.GetComponentInChildren<SpriteRenderer>();
+            Collider2D collider = enemy.EntityDamageArea != null ? enemy.EntityDamageArea.DamageAreaCollider : null;
+
+            bool spriteOn = sprite != null && sprite.enabled;
+            float alpha = sprite != null ? sprite.color.a : -1f;
+            bool colliderOn = collider != null && collider.enabled;
+
+            // "senza sprite" = this copy is not in play: the renderer is off (WaxCrawler family) or
+            // the alpha is collapsed (Swimmer family). The SECOND test is what the twin case's
+            // predicate - collider.enabled && sprite.enabled - cannot see: a Dirt Diver faded out has
+            // sprite=True in every sample of the measured session.
+            bool hasSprite = spriteOn && alpha > 0.01f;
+
+            ModLog.Info($"[Sprite] puppet {(hasSprite ? "con sprite" : "senza sprite")}: {FullId(id)} " +
+                        $"tipo={enemy.GetType().Name} " +
+                        $"esito={(revealed ? "rivelato" : "nessuna strada")} " +
+                        $"attivo={enemy.gameObject.activeSelf} " +
+                        $"sprite={(sprite == null ? "n/d" : spriteOn.ToString())} " +
+                        $"alpha={(sprite == null ? "n/d" : alpha.ToString("F2", CultureInfo.InvariantCulture))} " +
+                        $"collider={(collider == null ? "n/d" : colliderOn.ToString())}");
         }
 
         /// <summary>
