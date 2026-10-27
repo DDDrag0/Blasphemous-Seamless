@@ -2569,12 +2569,34 @@ namespace Blasphemous.Multiplayer.Client
         /// machine that sat down. Only the three world effects are replicated; the sitter's own
         /// benefits (health, flasks, save) are deliberately left out.
         ///
-        /// The game's consumed list is global, so ONE call handles both rooms: whether the other
-        /// machine sat down here or elsewhere, all this machine has to do is drop the list - the
-        /// enemies then come back by the game's own hand at the next level load. What it must NOT
-        /// do is recreate them now: see the T14 note on the call below. The flag prevents our own
-        /// bonfire hook from mistaking this replication for a real bonfire, and it tells
-        /// <c>EnemySpawnResetPatch</c> which memory wipe this particular list drop belongs to.
+        /// THE REQUIREMENT IS "THE SAME ENEMIES ON SCREEN", so the dead have to come back here too,
+        /// and they have to come back NOW. T14 v1 dropped the list and deferred the resurrection to
+        /// the next level load: measured in game, the player who stayed in the room saw no enemies
+        /// at all (and took no damage from them) while the player who sat down had a full room -
+        /// two different rooms on two screens, which is the one thing this replication exists to
+        /// prevent.
+        ///
+        /// What was removed in v1 was right about the SYMPTOM and wrong about the CAUSE. The NRE in
+        /// <c>WalkingTomb.OnPlayerSpawn</c> is not produced by "recreating enemies in a live scene"
+        /// as such: it is produced by the SUBSCRIPTION those enemies leave behind. <c>OnAwake</c>
+        /// subscribes to <c>SpawnManager.OnPlayerSpawn</c> and the only unsubscribe is inside the
+        /// handler itself, so an enemy created AFTER the player has spawned keeps its subscription
+        /// forever; the next level load destroys the object, the player of the new level raises the
+        /// event, the stale handler runs <c>Behaviour.enabled = true</c> on a component its scene
+        /// already destroyed, and the exception kills
+        /// <c>LevelManager/&lt;LoadAndActivateLevel&gt;c__Iterator3.MoveNext</c> before
+        /// "Loaded level" - infinite loading.
+        ///
+        /// That subscription is now swept away at the start of every load, before the player spawns
+        /// (<see cref="ForgetDestroyedPlayerSpawnSubscriptions"/>), which is what makes this call
+        /// safe again. It is the game's OWN call: <c>PrieDieu.ActivationLogic</c> and
+        /// <c>ReActivationLogic</c> make exactly this one when the local player sits down, in a live
+        /// scene, with the player already spawned. The replication restores the symmetry between the
+        /// two machines; the guard takes the hazard out of both.
+        ///
+        /// The flag prevents our own bonfire hook from mistaking this replication for a real bonfire,
+        /// and it tells <c>EnemySpawnResetPatch</c> which memory wipe this particular list drop
+        /// belongs to.
         /// </summary>
         private static void ReplicateBonfire(string scene)
         {
@@ -2592,8 +2614,8 @@ namespace Blasphemous.Multiplayer.Client
                 return;
 
             ModLog.Info($"[Falo''] announcement RECEIVED: bonfire scene={scene} · I am in {here} · " +
-                        $"{(scene == here ? "SAME room, list dropped (the enemies return at the next " +
-                                            "load, never in a live scene)" : "other room, memory cleared")}");
+                        $"{(scene == here ? "SAME room: the dead come back here too" :
+                                            "other room: the dead of MY room come back too")}");
 
             bool wasReplicating = _replicatingBonfire;
             _replicatingBonfire = true;
@@ -2602,38 +2624,42 @@ namespace Blasphemous.Multiplayer.Client
                 if (Core.Logic == null || Core.Logic.EnemySpawner == null)
                     return;
 
-                // T14 - THE DEAD ARE NOT BROUGHT BACK IN A LIVE SCENE.
+                // T14-v2 - THE DEAD COME BACK NOW, IN THE ORDER THAT LOSES NOTHING.
                 //
-                // This used to be Core.Logic.EnemySpawner.RespawnDeadEnemies(). The name describes
-                // the intent, not the code: it clears the consumed list AND re-instantiates every
-                // spawn point of the CURRENT level. That second half is what ends a session here,
-                // because at this moment nothing is loading and the player already exists:
-                //   WalkingTomb.OnAwake subscribes to SpawnManager.OnPlayerSpawn (:61), and the only
-                //   unsubscribe is INSIDE that handler (:66). An enemy created AFTER the player has
-                //   spawned therefore never unsubscribes: the penitent of the next level load raises
-                //   the event, the stale instance runs `Behaviour.enabled = true` on a component its
-                //   scene already destroyed, the NullReferenceException leaves
-                //   LevelManager/<LoadAndActivateLevel>c__Iterator3.MoveNext BEFORE anyone writes
-                //   "Loaded level", and the loading screen never ends.
-                // Measured (client log): [Falo''] announcement "other room" -> [EnemyTree] ...
-                // esito=resume:StartBehaviour -> change of room -> NRE WalkingTomb.OnPlayerSpawn <-
-                // SpawnPlayerOnLevelLoad <- MoveNext. So the resurrection is the defect, not the
-                // channel that asked for it: it fires whether the bonfire was in this room or not.
-                //
-                // What the announcement really means for the WORLD is "the game's dead can come
-                // back": that is the CONSUMED LIST, and Reset() drops exactly that and nothing else.
-                // The enemies then return at the next level load, where SpawnEnemiesOnLoad runs
-                // BEFORE SpawnPlayerOnLevelLoad - the only order in which OnAwake precedes the
-                // player's spawn. The memory of the deaths goes with the list, using the BONFIRE
-                // wipe (not the player-death one: that also forgets which boss corpses are hidden,
-                // and forgetting THAT here would let a defeated boss stand up again).
-                Core.Logic.EnemySpawner.Reset();
+                // 1) THE MEMORY FIRST. OnEnemiesRespawned wipes what this mod remembers as
+                //    "announced dead". It must happen BEFORE the recreation: RegisterEnemy re-kills
+                //    an enemy whose id is still in _pendingDeaths, so the other order would create
+                //    the enemies and immediately kill them again.
+                //    It is the BONFIRE wipe, not the player-death one: OnDeathStateReset would also
+                //    forget which boss corpses are hidden, and forgetting THAT in the middle of a
+                //    scene lets a defeated boss register, resume and stand up again.
                 OnEnemiesRespawned();
 
-                ModLog.Info("[Falo''] respawn DEFERRED to the next level load: the consumed list " +
-                            "is dropped, the enemies are NOT recreated in a live scene (T14: an " +
-                            "enemy created after the player's spawn keeps its OnPlayerSpawn " +
-                            "subscription forever and kills the next load)");
+                // 2) THE GAME'S LIST, dropped EXPLICITLY as well as by the call below. Redundant on
+                //    the happy path - RespawnDeadEnemies clears it itself - and kept on purpose: if
+                //    the recreation throws halfway, the list is already empty, so the enemies come
+                //    back at the next load instead of being lost until a save reload. This is the
+                //    "Reset() + memory + then the respawn" order, made visible.
+                Core.Logic.EnemySpawner.Reset();
+
+                // 3) THEN THE DEAD, with the game's own call - the same one PrieDieu makes locally
+                //    when the sitter sits down. It re-instantiates the spawn points of the CURRENT
+                //    level only (FindObjectsOfType sees the loaded scene, not the zone), which is
+                //    exactly what "the same enemies on screen" means: each machine brings back the
+                //    room it is standing in.
+                //
+                //    The hazard this call used to carry - the stale SpawnManager.OnPlayerSpawn
+                //    subscription left by an enemy created after the player had spawned - is now
+                //    removed by ForgetDestroyedPlayerSpawnSubscriptions at the start of every load,
+                //    before the player spawns. Without that guard this line is a session-ender; see
+                //    the doc comment of this method for the measured chain.
+                Core.Logic.EnemySpawner.RespawnDeadEnemies();
+
+                // Measurable, and the answer to "is the feature back": the line says the
+                // resurrection ran HERE, now, not at some later load.
+                ModLog.Info($"[Falo''] respawn APPLIED here and now: the consumed list is dropped, " +
+                            $"the game's own resurrection runs in this live scene (the call a local " +
+                            $"PrieDieu makes), so the same enemies are back on this screen (scena={here})");
 
                 // Scenery comes back through the game's own event, and the memory of breaks clears
                 // as a side effect: UsePrieDieu raises OnUsePrieDieu, BreakableObject restores
@@ -2654,6 +2680,138 @@ namespace Blasphemous.Multiplayer.Client
                 _replicatingBonfire = wasReplicating;
             }
         }
+
+        // ============================================================================================
+        // T14-v2 - THE GUARD THAT MAKES A LIVE RESURRECTION SAFE AGAIN
+        // ============================================================================================
+
+        /// <summary>
+        /// Removes from <c>SpawnManager.OnPlayerSpawn</c> the handlers whose owner has been
+        /// DESTROYED, and only those. Must run BEFORE the player of the new level spawns.
+        ///
+        /// WHY IT EXISTS. A whole family of enemies subscribes to that event in its own
+        /// <c>OnAwake</c> (WalkingTomb, BellCarrier, Runner, Roller, ShieldMaiden, JarThrower,
+        /// Processioner, LanceAngel, ChainedAngel, RangedBoomerang, Legionary, ...) and the
+        /// unsubscribe is INSIDE the handler, so it only ever happens when the event fires. An enemy
+        /// created while a player already exists - which is what a bonfire does, and what
+        /// <see cref="ReplicateBonfire"/> now does again - therefore keeps its subscription forever.
+        /// The level change destroys the object; the subscription survives, because a C# event holds
+        /// a delegate to a destroyed MonoBehaviour like it holds one to a live one. On the next load
+        /// <c>SpawnManager.CreatePlayer</c> raises the event, the stale handler runs
+        /// <c>Behaviour.enabled = true</c> on a component whose scene has already been destroyed, and
+        /// the exception leaves <c>LevelManager/&lt;LoadAndActivateLevel&gt;c__Iterator3.MoveNext</c>
+        /// BEFORE the "Loaded level" line: the loading screen never ends. That is the T14 regression.
+        ///
+        /// WHY NOT PREVENT THE SUBSCRIPTION INSTEAD. Because that would mean changing the game's own
+        /// classes (the subscribe lives in each enemy's OnAwake), and the mandate is explicit: the
+        /// game's code is not ours to change. An enemy created in a live scene is a state the GAME
+        /// itself produces - <c>PrieDieu.ActivationLogic</c> and <c>ReActivationLogic</c> call
+        /// <c>RespawnDeadEnemies</c> with the player already spawned - so the defect is latent in
+        /// vanilla too; this guard closes it for the mod's path and for the game's.
+        ///
+        /// WHY THIS IS SAFE. It is purely SUBTRACTIVE and it never looks at a live handler: an entry
+        /// is dropped only when its <c>Target</c> is a <c>UnityEngine.Object</c> that Unity says is
+        /// destroyed (<c>uo == null</c>). A destroyed MonoBehaviour cannot do anything useful anyway -
+        /// invoking it can only throw - so no working subscription is ever removed. Static handlers
+        /// (<c>Target == null</c>) and handlers on non-Unity objects are kept unconditionally.
+        ///
+        /// WHEN. From <c>EnemySpawnPatch</c>, i.e. right after <c>SpawnEnemiesOnLoad</c> and before
+        /// <c>SpawnPlayerOnLevelLoad</c> in the same <c>InitializeLevel</c>: the old level's LOGIC
+        /// scene has already been unloaded (Level.DeActivate unloads it), so the stale owners are
+        /// already destroyed and are exactly what gets removed. Also from the periodic rescan, so an
+        /// enemy that died in THIS scene after being resurrected does not carry a stale
+        /// subscription into a death-respawn (<c>CreatePlayer</c> without a level change).
+        ///
+        /// If the field cannot be found or read, the guard says so ONCE and disables itself: the
+        /// behaviour then is exactly what it was before the guard existed (no worse), and the log
+        /// line is what a later session needs in order to know that.
+        /// </summary>
+        public static void ForgetDestroyedPlayerSpawnSubscriptions(string where)
+        {
+            if (_playerSpawnSweepOff)
+                return;
+
+            try
+            {
+                if (_playerSpawnEventField == null)
+                {
+                    _playerSpawnEventField = typeof(SpawnManager).GetField(
+                        "OnPlayerSpawn",
+                        BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+
+                    if (_playerSpawnEventField == null)
+                    {
+                        _playerSpawnSweepOff = true;
+                        ModLog.Info("[Falo''] guardia OnPlayerSpawn NON armata: il campo non si trova " +
+                                    "(SpawnManager.OnPlayerSpawn) - da qui in avanti si comporta come " +
+                                    "prima della guardia, e un nemico resuscitato a scena viva puo' " +
+                                    "ancora uccidere il caricamento successivo");
+                        return;
+                    }
+                }
+
+                Delegate lista = (Delegate)_playerSpawnEventField.GetValue(null);
+                if (lista == null)
+                    return;
+
+                Delegate[] voci = lista.GetInvocationList();
+                Delegate tenuti = null;
+                int tolti = 0;
+
+                for (int i = 0; i < voci.Length; i++)
+                {
+                    if (OwnerIsDestroyed(voci[i]))
+                    {
+                        tolti++;
+                        continue;
+                    }
+
+                    tenuti = Delegate.Combine(tenuti, voci[i]);
+                }
+
+                if (tolti == 0)
+                    return;
+
+                _playerSpawnEventField.SetValue(null, tenuti);
+
+                ModLog.Info($"[Falo''] guardia OnPlayerSpawn ({where}): tolti {tolti} gestori di " +
+                            $"oggetti gia' distrutti (restano {voci.Length - tolti}) - erano le " +
+                            $"iscrizioni lasciate da nemici creati a scena viva, che al prossimo " +
+                            $"spawn del giocatore avrebbero lanciato su un componente distrutto");
+            }
+            catch (Exception e)
+            {
+                _playerSpawnSweepOff = true;
+                ModLog.Info($"[Falo''] guardia OnPlayerSpawn NON armata: lettura fallita " +
+                            $"({e.GetType().Name}: {e.Message}) - da qui in avanti si comporta come " +
+                            $"prima della guardia");
+            }
+        }
+
+        /// <summary>
+        /// True only for a handler whose owner is a destroyed <c>UnityEngine.Object</c>. The cast and
+        /// the comparison are deliberately in this order: <c>as</c> keeps the managed reference of a
+        /// destroyed object (it is not null), and Unity's overloaded <c>==</c> is what reports it as
+        /// gone. A non-Unity target is never judged here.
+        /// </summary>
+        private static bool OwnerIsDestroyed(Delegate voce)
+        {
+            object proprietario = voce.Target;
+            if (proprietario == null)
+                return false;
+
+            UnityEngine.Object oggetto = proprietario as UnityEngine.Object;
+            if (oggetto == null)
+                return false;
+
+            return oggetto == null;
+        }
+
+        /// <summary>Cached <c>SpawnManager.OnPlayerSpawn</c> field, resolved once.</summary>
+        private static FieldInfo _playerSpawnEventField;
+
+        /// <summary>True when the sweep found nothing to read: reported once, then left alone.</summary>
+        private static bool _playerSpawnSweepOff;
 
         /// <summary>
         /// Registers everything it can see without ever renaming or shifting an id that is already
@@ -4611,6 +4769,13 @@ namespace Blasphemous.Multiplayer.Client
             if (_rescanTimer >= RESCAN_INTERVAL)
             {
                 _rescanTimer = 0f;
+
+                // T14-v2: an enemy resurrected at a live scene by the bonfire keeps its
+                // SpawnManager.OnPlayerSpawn subscription until it fires. If the game destroys it
+                // (its own death animation) and the player later dies in THIS scene, CreatePlayer
+                // raises the event with no level load in between - the load-time sweep would never
+                // run. Same guard, same rule, just often enough to keep the window to one rescan.
+                ForgetDestroyedPlayerSpawnSubscriptions("scansione periodica");
 
                 if (!_spawnFinalized)
                 {

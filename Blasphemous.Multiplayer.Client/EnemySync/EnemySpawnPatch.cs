@@ -18,6 +18,12 @@ namespace Blasphemous.Multiplayer.Client
     /// scene data and therefore identical on every machine. The game's <c>Enemy.SpawningId</c>
     /// cannot be used because <c>EnemySpawnPoint.Awake</c> sets it to <c>gameObject.GetHashCode()</c>,
     /// a per-process instance id.
+    ///
+    /// THE GUARD LIVES HERE, AND THE ORDER IS THE REASON. <c>LevelManager.InitializeLevel</c> calls
+    /// <c>SpawnEnemiesOnLoad</c> and then <c>SpawnPlayerOnLevelLoad</c> in the same frame, so this
+    /// postfix is the last moment that is still BEFORE the player's spawn: the only window in which
+    /// the stale <c>SpawnManager.OnPlayerSpawn</c> handlers of the previous scene can be removed
+    /// before they are invoked. See <see cref="EnemySyncManager.ForgetDestroyedPlayerSpawnSubscriptions"/>.
     /// </summary>
     [HarmonyPatch(typeof(EnemySpawner), nameof(EnemySpawner.SpawnEnemiesOnLoad))]
     public class EnemySpawnPatch
@@ -25,6 +31,11 @@ namespace Blasphemous.Multiplayer.Client
         [HarmonyPostfix]
         public static void Postfix()
         {
+            // T14-v2: before anything else, take out the subscriptions that would throw when the
+            // player of THIS level spawns. Not a fix of the enemies, a guard on the event.
+            EnemySyncManager.ForgetDestroyedPlayerSpawnSubscriptions(
+                "caricamento del livello, prima dello spawn del giocatore");
+
             EnemySyncManager.OnEnemiesSpawned();
         }
     }
