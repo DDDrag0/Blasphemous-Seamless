@@ -2569,10 +2569,12 @@ namespace Blasphemous.Multiplayer.Client
         /// machine that sat down. Only the three world effects are replicated; the sitter's own
         /// benefits (health, flasks, save) are deliberately left out.
         ///
-        /// One call handles both cases because the game's consumed list is global: standing in the
-        /// bonfire room recreates the enemies; standing elsewhere clears the list and the enemies
-        /// come back by themselves on re-entry. The flag prevents our own bonfire hook from
-        /// mistaking this replication for a real bonfire.
+        /// The game's consumed list is global, so ONE call handles both rooms: whether the other
+        /// machine sat down here or elsewhere, all this machine has to do is drop the list - the
+        /// enemies then come back by the game's own hand at the next level load. What it must NOT
+        /// do is recreate them now: see the T14 note on the call below. The flag prevents our own
+        /// bonfire hook from mistaking this replication for a real bonfire, and it tells
+        /// <c>EnemySpawnResetPatch</c> which memory wipe this particular list drop belongs to.
         /// </summary>
         private static void ReplicateBonfire(string scene)
         {
@@ -2590,7 +2592,8 @@ namespace Blasphemous.Multiplayer.Client
                 return;
 
             ModLog.Info($"[Falo''] announcement RECEIVED: bonfire scene={scene} · I am in {here} · " +
-                        $"{(scene == here ? "SAME room, full respawn" : "other room, clearing the memory")}");
+                        $"{(scene == here ? "SAME room, list dropped (the enemies return at the next " +
+                                            "load, never in a live scene)" : "other room, memory cleared")}");
 
             bool wasReplicating = _replicatingBonfire;
             _replicatingBonfire = true;
@@ -2599,7 +2602,38 @@ namespace Blasphemous.Multiplayer.Client
                 if (Core.Logic == null || Core.Logic.EnemySpawner == null)
                     return;
 
-                Core.Logic.EnemySpawner.RespawnDeadEnemies();
+                // T14 - THE DEAD ARE NOT BROUGHT BACK IN A LIVE SCENE.
+                //
+                // This used to be Core.Logic.EnemySpawner.RespawnDeadEnemies(). The name describes
+                // the intent, not the code: it clears the consumed list AND re-instantiates every
+                // spawn point of the CURRENT level. That second half is what ends a session here,
+                // because at this moment nothing is loading and the player already exists:
+                //   WalkingTomb.OnAwake subscribes to SpawnManager.OnPlayerSpawn (:61), and the only
+                //   unsubscribe is INSIDE that handler (:66). An enemy created AFTER the player has
+                //   spawned therefore never unsubscribes: the penitent of the next level load raises
+                //   the event, the stale instance runs `Behaviour.enabled = true` on a component its
+                //   scene already destroyed, the NullReferenceException leaves
+                //   LevelManager/<LoadAndActivateLevel>c__Iterator3.MoveNext BEFORE anyone writes
+                //   "Loaded level", and the loading screen never ends.
+                // Measured (client log): [Falo''] announcement "other room" -> [EnemyTree] ...
+                // esito=resume:StartBehaviour -> change of room -> NRE WalkingTomb.OnPlayerSpawn <-
+                // SpawnPlayerOnLevelLoad <- MoveNext. So the resurrection is the defect, not the
+                // channel that asked for it: it fires whether the bonfire was in this room or not.
+                //
+                // What the announcement really means for the WORLD is "the game's dead can come
+                // back": that is the CONSUMED LIST, and Reset() drops exactly that and nothing else.
+                // The enemies then return at the next level load, where SpawnEnemiesOnLoad runs
+                // BEFORE SpawnPlayerOnLevelLoad - the only order in which OnAwake precedes the
+                // player's spawn. The memory of the deaths goes with the list, using the BONFIRE
+                // wipe (not the player-death one: that also forgets which boss corpses are hidden,
+                // and forgetting THAT here would let a defeated boss stand up again).
+                Core.Logic.EnemySpawner.Reset();
+                OnEnemiesRespawned();
+
+                ModLog.Info("[Falo''] respawn DEFERRED to the next level load: the consumed list " +
+                            "is dropped, the enemies are NOT recreated in a live scene (T14: an " +
+                            "enemy created after the player's spawn keeps its OnPlayerSpawn " +
+                            "subscription forever and kills the next load)");
 
                 // Scenery comes back through the game's own event, and the memory of breaks clears
                 // as a side effect: UsePrieDieu raises OnUsePrieDieu, BreakableObject restores

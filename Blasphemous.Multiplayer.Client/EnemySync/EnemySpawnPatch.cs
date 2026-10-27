@@ -84,6 +84,13 @@ namespace Blasphemous.Multiplayer.Client
         [HarmonyPrefix]
         public static bool Prefix()
         {
+            // The mod's OWN list drop must never be vetoed: T14 made the bonfire replication call
+            // Reset() instead of RespawnDeadEnemies() (see EnemySyncManager.ReplicateBonfire), and
+            // a veto here would silently undo the only part of a replicated bonfire that is left.
+            // The player-death flag has nothing to say about it: a bonfire announced by the other
+            // machine is a fact about the world, not a local death being suppressed.
+            if (EnemySyncManager.IsReplicatingBonfire)
+                return true;
             if (!PlayerDeathSync.SuppressingWorldReset)
                 return true;
 
@@ -95,6 +102,15 @@ namespace Blasphemous.Multiplayer.Client
         [HarmonyPostfix]
         public static void Postfix()
         {
+            // The replication drops the list with Reset(), so this postfix runs for it too - but
+            // the memory it must forget is the BONFIRE one, which ReplicateBonfire already wipes
+            // with OnEnemiesRespawned. OnDeathStateReset would ALSO clear _hiddenBossCorpses and
+            // the two boss-death latches, and forgetting which boss corpses are hidden in the
+            // middle of a scene lets a defeated boss register, resume and stand up again. So the
+            // two wipes stay apart: a bonfire forgets what a bonfire forgets.
+            if (EnemySyncManager.IsReplicatingBonfire)
+                return;
+
             EnemySyncManager.OnDeathStateReset();
         }
     }
