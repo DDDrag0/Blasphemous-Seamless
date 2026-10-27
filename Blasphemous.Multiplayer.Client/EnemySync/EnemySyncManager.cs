@@ -945,7 +945,7 @@ namespace Blasphemous.Multiplayer.Client
             }
 
             return string.Format(
-                "scene={0} role={1} connected={2} spawnPoints={3} tracked={4} registered={5} ids={6} fingerprint={7} | sent={8} recv={9} dmgSent={10} dmgApplied={11} killsSent={12}{13}",
+                "scene={0} role={1} connected={2} spawnPoints={3} tracked={4} registered={5} ids={6} fingerprint={7} | sent={8} recv={9} dmgSent={10} dmgApplied={11} killsSent={12} vitaScartate={13}{14}",
                 _scene,
                 IsHost ? (Main.Multiplayer.NetworkManager.IsConnected ? "HOST" : "solo") : "peer",
                 Main.Multiplayer.NetworkManager.IsConnected,
@@ -959,6 +959,7 @@ namespace Blasphemous.Multiplayer.Client
                 _damageSent,
                 _damageApplied,
                 _killsSent,
+                _lifeWritesDropped,
                 warning);
         }
 
@@ -1899,6 +1900,7 @@ namespace Blasphemous.Multiplayer.Client
             _lastAnimChangeAt.Clear();
             _treeStateLogged.Clear();
             _deadReleaseLogged.Clear();
+            _lifeDropLog.Clear();
             _bossOwnLogged.Clear();
             _bossLifeZeroLogged.Clear();
             _frozenGravityScale.Clear();
@@ -1942,6 +1944,7 @@ namespace Blasphemous.Multiplayer.Client
             _damageSent = 0;
             _damageApplied = 0;
             _killsSent = 0;
+            _lifeWritesDropped = 0;
             _registrations = 0;
             _duplicateIds = 0;
             _listFingerprint = 0;
@@ -5210,6 +5213,82 @@ namespace Blasphemous.Multiplayer.Client
             }
         }
 
+        // ============================================================================================
+        // [Vita] — THE MEASUREMENT OF A REFUSED LIFE WRITE
+        //
+        // The authority guard in ReceiveEnemyUpdate is silent BY CONSTRUCTION: a discarded write leaves
+        // no trace in the game state, so without this line "the guard works" and "the guard never
+        // fired" would look identical in a log - and a defence that is never seen firing is a defence
+        // nobody can trust. One line per refusal, rate-limited PER ENEMY, because the conflicting
+        // window writes at the packet rate (20 Hz), not per frame; the count travels with the line so a
+        // burst reads as one number instead of fifty lines.
+        // ============================================================================================
+
+        /// <summary>Per-enemy rate limit of the [Vita] line: a conflicting window runs at 20 Hz.</summary>
+        private const float LIFE_DROP_LOG_COOLDOWN = 2f;
+
+        /// <summary>When the [Vita] line last spoke for an enemy, and how many refusals it stands for.</summary>
+        private static readonly Dictionary<string, LifeDropLog> _lifeDropLog = new Dictionary<string, LifeDropLog>();
+
+        /// <summary>Session total of refused life writes, per scene. Zero says the guard never fired.</summary>
+        private static int _lifeWritesDropped;
+
+        private class LifeDropLog
+        {
+            public float Last;
+            public int Count;
+        }
+
+        /// <summary>
+        /// Writes the [Vita] marker for a life value that was REFUSED: it names the enemy, who sent it,
+        /// what it would have written and what this machine is keeping. Never throws - a diagnostic must
+        /// not cancel the packet, which also carries position, animation and facing.
+        /// </summary>
+        private static void LogLifeWriteDropped(Enemy enemy, string id, float received,
+                                                bool senderSaysOwner, bool iWasSimulating, bool isBoss)
+        {
+            _lifeWritesDropped++;
+
+            try
+            {
+                if (string.IsNullOrEmpty(id))
+                    return;
+
+                LifeDropLog record;
+                if (!_lifeDropLog.TryGetValue(id, out record))
+                {
+                    record = new LifeDropLog();
+                    _lifeDropLog[id] = record;
+                }
+
+                record.Count++;
+
+                // The first refusal for this enemy speaks at once; after that, at most one line per
+                // cooldown, carrying how many were silenced since.
+                if (record.Count > 1 && Time.time - record.Last < LIFE_DROP_LOG_COOLDOWN)
+                    return;
+
+                record.Last = Time.time;
+
+                float local = enemy == null ? -1f : enemy.CurrentLife;
+
+                // Two reasons, and they are different defects: two machines claiming the same body
+                // (the measured one), or a packet whose sender does not even claim it.
+                string motivo = senderSaysOwner
+                    ? "io stavo simulando: due scrittori sullo stesso corpo"
+                    : "il mittente non si dichiara owner: la sua vita non e' un riferimento";
+
+                ModLog.Info($"[Vita] scartata: nemico={FullId(id)} da={(IsHost ? "client" : "host")} " +
+                            $"vitaRicevuta={received:F0} vitaLocale={local:F0} boss={isBoss} " +
+                            $"mittente_owner={senderSaysOwner} io_simulavo={iWasSimulating} " +
+                            $"scarti={record.Count} · motivo={motivo}");
+            }
+            catch (Exception)
+            {
+                // A marker must never stop the receive: here we lose a line, not the packet.
+            }
+        }
+
         /// <summary>Position, health and animation state broadcast sent by the host.</summary>
         public static void ReceiveEnemyUpdate(uint handle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedRemotely, byte orientation)
         {
@@ -5258,6 +5337,53 @@ namespace Blasphemous.Multiplayer.Client
                 if (ownedRemotely)
                     claimState.RemoteEverClaimed = true;
             }
+
+            // ============================================================================================
+            // [Vita] — "ONLY THE OWNER WRITES THE LIFE" (NU2)
+            //
+            // The defect, measured. The life that travels in every update used to be written with
+            // enemy.SetHealth(currentLife) for EVERY enemy that is not a boss, with NO authority check:
+            // neither "am I the writer of this body?" nor "is the sender the writer?". It only worked
+            // because of a CONVENTION - only the owner transmits (`if (!previous.OwnedByLocal) continue;`
+            // in the send loop) - and a convention is not a check. When the two machines both believe
+            // they own the enemy (the ownership oscillation at scene entry, measured in the same
+            // session: three changes in 0.15 s), each one OVERWRITES the other's life. Measured symptom:
+            // the Swimmer `sp|D02Z01S03|SPAWN|-341.00|83.00` goes 50 -> 36 -> 8 through the damage relay
+            // and is then read back at 22 - a LANDED HIT undone.
+            //
+            // The rule is the principle "one writer per body", applied to the one value this method can
+            // write: the OWNER of the enemy writes its life. A machine that is SIMULATING it (its tree
+            // running, its own Damage() applying, its health produced locally) must not accept an
+            // absolute life from anyone: while it simulates, the peer's hits reach it through the
+            // DAMAGE channel, which carries EVENTS (each hit once), not through an absolute overwrite.
+            //
+            // ⇒ The condition, from the only two facts available here:
+            //   (a) `ownedRemotely` — the packet's own declaration "I am simulating this enemy". It is
+            //       the field the sender fills from its OwnedByLocal, and the send gate above means it
+            //       is true for every packet that exists; it is not redundant, because it is what makes
+            //       the "the sender says I own it" branch refuse to write (there the sender is not the
+            //       owner, so its life is not a reference at all).
+            //   (b) `iWasSimulating` — "I considered myself the writer", read from the SAME record the
+            //       send loop consults (EnemyState.OwnedByLocal) and read BEFORE this packet rewrites
+            //       it: the two ownership branches below set that field on their way to this line, so
+            //       reading it afterwards would make the check tautological.
+            //       ⇒ accept  ⇔  ownedRemotely && !iWasSimulating
+            //       ⇒ drop    ⇔  otherwise, with a rate-limited [Vita] line (LogLifeWriteDropped).
+            //
+            // What is deliberately NOT changed:
+            //   ■ the life still arrives from the owner: a puppet that was not simulating (and every
+            //     machine that entered the scene with a fresh copy) accepts it exactly as before - this
+            //     is not "discard the life", it is "discard the writes that have no authority";
+            //   ■ the death-as-a-consequence-of-health branch below is its own channel (announcement +
+            //     kill) and is untouched: refusing it would let a machine that wrongly believes itself
+            //     the owner keep an enemy the true owner has already killed alive forever;
+            //   ■ nothing is added to the protocol: both facts are already in this method.
+            // ============================================================================================
+
+            // "Who was the writer when this value ARRIVED." With no record (an id this machine cannot
+            // resolve) the body itself answers: a paused tree means this machine is not simulating it.
+            bool iWasSimulating = claimState != null ? claimState.OwnedByLocal : !IsPuppet(enemy);
+            bool senderIsTheOwner = ownedRemotely && !iWasSimulating;
 
             // Ownership decides what happens here. If the sender owns this enemy, this machine must
             // NOT simulate it: pause the behaviour tree and follow the state being sent.
@@ -5338,11 +5464,22 @@ namespace Blasphemous.Multiplayer.Client
 
             if (!isBoss)
             {
-                // The life is written with the game's own setter, never assigned to the field:
-                // Entity.SetHealth writes the value and, at or below zero, calls KillInstanteneously
-                // for us. Assigning the field left the enemy at zero health with Get_Dead() true
-                // (Entity.Dead = !(Life.Current > 0)) but the death sequence never started.
-                enemy.SetHealth(currentLife);
+                if (senderIsTheOwner)
+                {
+                    // The life is written with the game's own setter, never assigned to the field:
+                    // Entity.SetHealth writes the value and, at or below zero, calls KillInstanteneously
+                    // for us. Assigning the field left the enemy at zero health with Get_Dead() true
+                    // (Entity.Dead = !(Life.Current > 0)) but the death sequence never started.
+                    enemy.SetHealth(currentLife);
+                }
+                else
+                {
+                    // NOT the owner of this body: the value is not a reference, and writing it would
+                    // overwrite the simulation that still holds it - which is the "life comes back"
+                    // measured in NU2. Dropped, and the drop is measured (a silent drop and a guard
+                    // that never fired would look identical in a log).
+                    LogLifeWriteDropped(enemy, claimedId, currentLife, ownedRemotely, iWasSimulating, false);
+                }
             }
             else if (ownedRemotely)
             {
@@ -5358,7 +5495,23 @@ namespace Blasphemous.Multiplayer.Client
                 //   inside AlignBossLife, with the reasoning written there.
                 // Only when the SENDER declares ownership: if it says "you own it", its life is not
                 // a reference and nothing is touched.
-                AlignBossLife(enemy, claimedId, claimState, currentLife);
+                //
+                // AND THE SAME AUTHORITY RULE AS A NORMAL ENEMY, which is the missing half of the
+                // sentence above. The boss path already demanded "the sender is the owner"; it never
+                // asked "and am I the writer?". One rule for every body: the owner writes the life,
+                // so a machine that is still simulating the boss does not re-align it to a value the
+                // peer produced. AlignBossLife's own constraints (one-shot per situation, never 0,
+                // never upward, never on a dead boss) are what keep this from resurrecting a bar; the
+                // latch is NOT consumed by a drop, so the alignment happens as soon as the two
+                // machines agree again instead of being lost.
+                if (senderIsTheOwner)
+                {
+                    AlignBossLife(enemy, claimedId, claimState, currentLife);
+                }
+                else
+                {
+                    LogLifeWriteDropped(enemy, claimedId, currentLife, ownedRemotely, iWasSimulating, true);
+                }
             }
 
             // Record the snapshot as a TARGET. The position is applied smoothly in Update, once per
