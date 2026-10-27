@@ -4764,6 +4764,28 @@ namespace Blasphemous.Multiplayer.Client
                         // Remembered as well as announced: a later reconnect must not depend on this
                         // machine still being in the room. Only reached while connected.
                         _announcedDeaths.Add(id);
+
+                        // T2-client - THE THIRD DEATH PATH, and the one that reaches a PUPPET.
+                        //
+                        // The two paths that deactivate a corpse (the synced health on the non-host,
+                        // and the death announcement) are not the only ones that conclude a death.
+                        // This branch does too, and it is the only one a PUPPET takes on the machine
+                        // whose game did NOT kill it: the enemy here is not ours, so nothing is
+                        // deactivated (the body is not ours to take out) and the game's own
+                        // WallEnemyDeathBehaviour.OnStateExit - the Destroy that runs the ONLY
+                        // repair of the climbable wall - may never come, because the behaviour tree
+                        // of a puppet is paused. Without this line the wall stays switched off for
+                        // the rest of the visit, which is exactly the client-side symptom: on the
+                        // client the log had zero [Parete] lines while the host had one.
+                        //
+                        // Only the WALL is repaired here: the body stays in the scene, on purpose.
+                        // The call is idempotent, so an announcement or a health kill that already
+                        // did the job makes this a silent no-op.
+                        RestoreClimbableWall(enemy, "morte vista da questa macchina sul corpo di un " +
+                                                    "PUPPET: il ramo della vita non lo tocca perche' non " +
+                                                    "e' suo, e il Destroy che ripara la parete puo' non " +
+                                                    "arrivare mai");
+
                         continue;
                     }
 
@@ -5701,6 +5723,22 @@ namespace Blasphemous.Multiplayer.Client
             _pendingDeaths.Add(enemyId);
             MarkSpawnPointConsumed(enemyId);
 
+            // T2-client - THE REPAIR DOES NOT DEPEND ON THIS MACHINE TRACKING THE ID.
+            //
+            // Everything below needs the id in _ids, and two real cases do not have it: the two
+            // machines built different lists ([Impronta] IMPRONTA DIVERSA, and the measured
+            // "handle=... non in _ids (ids=0, spawn=0)"), and an enemy whose spawn point resolves to
+            // no live instance. In both, DestroyDeadEnemy is never reached - so the corpse is never
+            // taken down AND the wall the enemy switched off is never switched back on, which is
+            // precisely the client-side symptom (a WallEnemy dead on the peer's screen, the wall
+            // still blocked). The repair is run on the OBJECT, resolved by id, before that decision:
+            // cheap, idempotent, and it cannot depend on bookkeeping that is known to diverge.
+            Enemy announcedUntracked = ResolveEnemy(enemyId);
+            if (announcedUntracked != null)
+                RestoreClimbableWall(announcedUntracked, "annuncio di morte con id NON tracciato qui " +
+                                                         "(liste divergenti): la riparazione non puo' " +
+                                                         "dipendere dal libro mastro");
+
             // Already tracked here: the enemy exists (or is being created) in this scene, so it has
             // to be taken down as well. Marking the spawn point only prevents FUTURE creations.
             for (int i = 0; i < _ids.Count; i++)
@@ -5949,8 +5987,14 @@ namespace Blasphemous.Multiplayer.Client
         /// already on - each is a silent return, and <c>SetActive(true)</c> on something already on
         /// changes nothing. Called twice, or called on the owner where OnDestroy may still arrive
         /// later, it is harmless.
+        ///
+        /// <paramref name="canale"/> says WHO concluded the death, and is only used to make the
+        /// measurement possible: the first version of this repair was reachable from the two paths
+        /// that deactivate a corpse, and the client's log had zero [Parete] lines - which reads as
+        /// "the repair did not run" but could equally be "it ran and found the wall already on".
+        /// A channel name in the line separates the two. Null keeps the original wording.
         /// </summary>
-        private static void RestoreClimbableWall(Enemy enemy)
+        private static void RestoreClimbableWall(Enemy enemy, string canale = null)
         {
             WallEnemy wallEnemy = enemy as WallEnemy;
             if (wallEnemy == null)
@@ -5967,8 +6011,12 @@ namespace Blasphemous.Multiplayer.Client
             string id = IdOf(enemy);
             string chi = string.IsNullOrEmpty(id) ? enemy.name : FullId(id);
 
-            ModLog.Info($"[Parete] {chi} riaccesa: sul peer il corpo esce di scena con " +
-                        "SetActive(false), quindi OnDestroy - l'unico posto che la ripara - non arriva mai");
+            string motivo = string.IsNullOrEmpty(canale)
+                ? "sul peer il corpo esce di scena con SetActive(false), quindi OnDestroy - " +
+                  "l'unico posto che la ripara - non arriva mai"
+                : canale;
+
+            ModLog.Info($"[Parete] {chi} riaccesa: {motivo}");
         }
 
         /// <summary>
@@ -6020,6 +6068,18 @@ namespace Blasphemous.Multiplayer.Client
             // Neutral damage: this is the mod settling an agreed death, not a blow somebody struck.
             ApplyDamage(enemy, enemy.CurrentLife + 1f, (byte)DamageArea.DamageType.Normal,
                         (byte)DamageArea.DamageElement.Normal, 0);
+
+            // T2-client - a fourth conclusion of death, and the one with the least hope of being
+            // followed by anything else: this method only APPLIES the damage, it never takes the
+            // corpse out of the scene (the body is not ours to take out). Whether the body is
+            // removed here, removed later by the per-frame sweep, or never removed because the id
+            // was dropped from the lookup, the wall must not wait for that. Run only if the damage
+            // really settled the death: if ApplyDamage did nothing (no damage area) the enemy is
+            // still alive and its wall must stay off.
+            if (enemy.Dead || enemy.Status.Dead || enemy.CurrentLife <= 0f)
+                RestoreClimbableWall(enemy, "morte applicata dall'annuncio di kill (EnemyKill): " +
+                                            "questo canale non toglie di scena nessun corpo, quindi " +
+                                            "la parete non puo' aspettare un Destroy che non arriva");
         }
 
         private static Enemy ResolveEnemy(string id)
