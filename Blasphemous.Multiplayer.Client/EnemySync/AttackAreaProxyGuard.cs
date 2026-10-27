@@ -26,7 +26,8 @@ namespace Blasphemous.Multiplayer.Client
     /// not a re-implementation of it.
     ///
     /// ONE target, deliberately: a second one on <c>OnTriggerExit2D</c> would raise the Harmony
-    /// count (274 -> 275) and would not measure anything new - the blind blow is latched on ENTRY
+    /// count (275 -> 276, after the NU1 one on <c>JarThrowerAnimator.ThrowJar</c>) and would not
+    /// measure anything new - the blind blow is latched on ENTRY
     /// (<c>IsTargetTouched</c>); the exit only clears it. Says so also in the report.
     /// </summary>
     [HarmonyPatch(typeof(AttackArea), "OnTriggerEnter2D")]

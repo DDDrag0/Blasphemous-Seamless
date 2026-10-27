@@ -213,7 +213,7 @@ if ($esito -eq 'zerobersagli') {
     $visibile | ForEach-Object { "  $_" }
     Write-Host ""
     Write-Host "  NOTHING MEASURED: the probe found no [HarmonyPatch] attribute at all." -ForegroundColor Red
-    Write-Host "  The mod has 274: a zero count means the DLL read is the wrong one ($ModDll)." -ForegroundColor Red
+    Write-Host "  The mod has 275: a zero count means the DLL read is the wrong one ($ModDll)." -ForegroundColor Red
     Write-Host "  This exit 1 does NOT mean 'some targets do not exist': nothing was measured." -ForegroundColor Yellow
     exit 1
 }
