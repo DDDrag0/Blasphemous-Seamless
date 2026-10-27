@@ -2711,9 +2711,26 @@ namespace Blasphemous.Multiplayer.Client
         ///
         /// WHY THIS IS SAFE. It is purely SUBTRACTIVE and it never looks at a live handler: an entry
         /// is dropped only when its <c>Target</c> is a <c>UnityEngine.Object</c> that Unity says is
-        /// destroyed (<c>uo == null</c>). A destroyed MonoBehaviour cannot do anything useful anyway -
-        /// invoking it can only throw - so no working subscription is ever removed. Static handlers
-        /// (<c>Target == null</c>) and handlers on non-Unity objects are kept unconditionally.
+        /// destroyed (<c>Target == null</c> through Unity's own operator). A destroyed MonoBehaviour
+        /// cannot do anything useful anyway - invoking it can only throw - so no working subscription
+        /// is ever removed. Static handlers (<c>Target == null</c>) and handlers on non-Unity objects
+        /// are kept unconditionally.
+        ///
+        /// T14-v3 - THE GUARD REMOVED NOTHING FOR TWO SESSIONS, AND THIS IS WHY. Two questions that
+        /// look like one are asked here and they need two DIFFERENT null tests: "is this Target even
+        /// a Unity object?" and "has Unity destroyed it?". Both were answered with the <c>==</c>
+        /// operator, and on a <c>UnityEngine.Object</c> that operator is Unity's: it is true for a
+        /// live-but-managed-null reference AND for a destroyed object. Used as the "is it a Unity
+        /// object at all" test it therefore answered "no" for exactly the objects the guard exists
+        /// for, the <c>return false</c> that keeps the entry fired, and the sweep reported
+        /// <c>tolti 0</c> - not because nothing was stale, but because nothing could ever be judged
+        /// stale. The measurement of T14-v3 (the NRE unchanged, the "tolti N" line never printed) is
+        /// that bug, not a different world: with the test fixed the same code removes the stale
+        /// handler, because the resurrected enemy and its <c>Behaviour</c> are the SAME GameObject
+        /// (<c>Enemy</c> carries <c>[RequireComponent(typeof(EnemyBehaviour))]</c>, so
+        /// <c>WalkingTomb.Behaviour</c> is on the WalkingTomb itself) and a level change destroys the
+        /// whole scene, both together. The rule that matters is the one below: <c>ReferenceEquals</c>
+        /// asks the managed question, <c>==</c> asks Unity's, and each one is used for its own.
         ///
         /// WHEN. From <c>EnemySpawnPatch</c>, i.e. right after <c>SpawnEnemiesOnLoad</c> and before
         /// <c>SpawnPlayerOnLevelLoad</c> in the same <c>InitializeLevel</c>: the old level's LOGIC
@@ -2726,7 +2743,7 @@ namespace Blasphemous.Multiplayer.Client
         /// behaviour then is exactly what it was before the guard existed (no worse), and the log
         /// line is what a later session needs in order to know that.
         /// </summary>
-        public static void ForgetDestroyedPlayerSpawnSubscriptions(string where)
+        public static void ForgetDestroyedPlayerSpawnSubscriptions(string where, bool logEvenIfZero = false)
         {
             if (_playerSpawnSweepOff)
                 return;
@@ -2770,7 +2787,19 @@ namespace Blasphemous.Multiplayer.Client
                 }
 
                 if (tolti == 0)
+                {
+                    // Silent on the periodic rescan (it runs every RESCAN_INTERVAL and would flood
+                    // the log), but spoken ONCE per level load: "0" and "the guard never ran" were
+                    // indistinguishable in the two sessions that had to diagnose this, and that is
+                    // exactly what made the operator bug above invisible for two rounds.
+                    if (logEvenIfZero)
+                    {
+                        ModLog.Info($"[Falo''] guardia OnPlayerSpawn ({where}): nessun gestore da " +
+                                    $"togliere ({voci.Length} iscritti, nessuno distrutto secondo Unity)");
+                    }
+
                     return;
+                }
 
                 _playerSpawnEventField.SetValue(null, tenuti);
 
@@ -2789,10 +2818,20 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
-        /// True only for a handler whose owner is a destroyed <c>UnityEngine.Object</c>. The cast and
-        /// the comparison are deliberately in this order: <c>as</c> keeps the managed reference of a
-        /// destroyed object (it is not null), and Unity's overloaded <c>==</c> is what reports it as
-        /// gone. A non-Unity target is never judged here.
+        /// True only for a handler whose owner is a destroyed <c>UnityEngine.Object</c>. The order of
+        /// the three tests is the whole point, and each one answers its own question.
+        ///
+        /// 1) <c>proprietario == null</c> - the owner is typed <c>object</c> here, so this is a plain
+        ///    managed test: a static handler has no owner and is never judged.
+        /// 2) <c>as</c> + <c>ReferenceEquals</c> - <c>as</c> does NOT use Unity's operator, so a
+        ///    DESTROYED object still comes back as a reference (that is exactly what a C# event holds
+        ///    on to). <c>ReferenceEquals</c> is therefore the only way to ask "was this a Unity object
+        ///    at all", and it is the test this method got wrong: written as <c>oggetto == null</c> it
+        ///    was Unity's operator, true for a destroyed object too, and the guard kept the entries it
+        ///    had to remove. A non-Unity target (a plain C# class) is never judged.
+        /// 3) <c>oggetto == null</c> - the LAST test, the only one that may use <c>==</c>, because
+        ///    asking Unity "does the native object still exist?" is precisely what that operator does.
+        ///    Destroyed means: the handler can only throw, so it is dropped.
         /// </summary>
         private static bool OwnerIsDestroyed(Delegate voce)
         {
@@ -2801,9 +2840,12 @@ namespace Blasphemous.Multiplayer.Client
                 return false;
 
             UnityEngine.Object oggetto = proprietario as UnityEngine.Object;
-            if (oggetto == null)
+
+            // Managed reference test ON PURPOSE: a destroyed object is not null here.
+            if (ReferenceEquals(oggetto, null))
                 return false;
 
+            // Unity's answer, and the only place where Unity's operator is the right question.
             return oggetto == null;
         }
 

@@ -33,8 +33,11 @@ namespace Blasphemous.Multiplayer.Client
         {
             // T14-v2: before anything else, take out the subscriptions that would throw when the
             // player of THIS level spawns. Not a fix of the enemies, a guard on the event.
+            // logEvenIfZero: this call is once per level load, so the "0" is worth a line - it says
+            // the guard ran and found nothing stale, which is not the same as the guard not running.
             EnemySyncManager.ForgetDestroyedPlayerSpawnSubscriptions(
-                "caricamento del livello, prima dello spawn del giocatore");
+                "caricamento del livello, prima dello spawn del giocatore",
+                logEvenIfZero: true);
 
             EnemySyncManager.OnEnemiesSpawned();
         }
