@@ -39,6 +39,13 @@ internal static class SteamLobbyImpl
     internal const string MarkerLobbyOwner = "[Steam] lobby: proprietario=";
     internal const string MarkerHostLeft = "[Steam] l'host ha chiuso la sessione";
     internal const string MarkerLeft = "[Steam] lobby lasciata";
+
+    /// <summary>
+    /// Marker: the lobby was NOT left because the game is shutting down (see P2PShutdownGate).
+    /// One line on purpose - if the next exit log shows it, the native call was skipped; if the
+    /// log shows neither this line nor <see cref="MarkerLeft"/>, there was no lobby to leave.
+    /// </summary>
+    internal const string MarkerLeftSkipped = "[Steam] chiusura in corso: lobby non lasciata da qui ";
     internal const string MarkerTimeout = "[Steam] timeout: ";
     internal const string MarkerError = "[Steam] error: ";
 
@@ -330,7 +337,9 @@ internal static class SteamLobbyImpl
 
     /// <summary>
     /// Leaves the current lobby (host or guest) and clears state. Idempotent: no-op and no log
-    /// line when there is no lobby, so Disconnect for a non-Steam user adds nothing.
+    /// line when there is no lobby, so Disconnect for a non-Steam user adds nothing. During
+    /// shutdown the local state is still cleared but no native LeaveLobby runs: the process
+    /// closes the lobby when it dies (see <see cref="P2PShutdownGate"/>).
     /// </summary>
     internal static void LeaveLobby()
     {
@@ -344,6 +353,40 @@ internal static class SteamLobbyImpl
 
             // A voluntary leave clears the last-joined memory; a link-loss reset keeps it.
             _lastJoinLobby = CSteamID.Nil;
+
+            // ====================================================================================
+            // 🔴 DURING SHUTDOWN THE LOBBY IS NOT LEFT HERE — and this is the fix of the exit
+            //    crash. The stack from the dump (scratch\ANALISI-LOG-SESSIONE.md §CRASH) is
+            //    Core.OnDestroy → ModLoader.Dispose → Multiplayer.OnDispose → SteamLobby.LeaveLobby
+            //    → SteamLobbyImpl.LeaveLobby → SteamMatchmaking.LeaveLobby → steam_api64 =
+            //    Access Violation 0xc0000005. It is the SAME FAMILY as the Close crash of
+            //    6b12e92: a native call made on a Steam module that is already tearing down.
+            //    The old gate covered CloseP2PSessionWithUser only, i.e. one road, not this one.
+            //
+            // ⭐ THE RULE, unchanged: no native call on a session during shutdown; the process
+            //    closes the lobby when it dies (Steam drops the lobby of a dead owner). This is
+            //    the declared limit, not a hope.
+            //
+            // ⚠️ THE STABLE STATE ABOVE STAYS OUTSIDE THE GATE, on purpose: it is ours, it is
+            //    RAM only, and "LeaveLobby that leaves half a lobby behind" would be worse than
+            //    one that logs. Only the two native calls are skipped.
+            //
+            // ⛔ THE GAME PATHS ARE UNTOUCHED - they still reach the calls below, because the gate
+            //    is raised in the first line of OnDispose and nowhere else: the "Disconnect"
+            //    button (ConnectionDisplay.TryDisconnect), "Stop host" (the button at :139), the
+            //    host that failed to start (:194), DropPendingWhileConnected and the host-left
+            //    callback (LobbyChatUpdate_t).
+            // ====================================================================================
+            if (P2PShutdownGate.Active)
+            {
+                if (host.m_SteamID != 0UL || (join.m_SteamID != 0UL && join.m_SteamID != host.m_SteamID))
+                {
+                    ModLog.Info(MarkerLeftSkipped + "host=" + host.m_SteamID + " join=" + join.m_SteamID +
+                                ": chiusura del processo, la lobby la chiude Steam (stato locale azzerato)");
+                }
+
+                return;
+            }
 
             if (host.m_SteamID != 0UL)
             {
