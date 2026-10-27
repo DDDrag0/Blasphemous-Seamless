@@ -7,6 +7,7 @@ using Gameplay.GameControllers.Penitent;
 using Gameplay.GameControllers.Penitent.Attack;
 using Gameplay.GameControllers.Enemies.Framework.IA;
 using Gameplay.GameControllers.Enemies.WaxCrawler;
+using Gameplay.GameControllers.Enemies.WallEnemy;
 using Gameplay.GameControllers.Bosses.BossFight;
 using Tools.Level.Layout;
 using Framework.Managers;
@@ -5147,8 +5148,11 @@ namespace Blasphemous.Multiplayer.Client
                 // immediately is the correct end.
                 //
                 // ForgetEnemy has already run, so this cannot race the announcement anymore.
-                if (enemy != null && enemy.gameObject != null && enemy.gameObject.activeSelf)
-                    enemy.gameObject.SetActive(false);
+                //
+                // Not SetActive(false) directly: DeactivateDeadEnemy runs first the repairs the game
+                // performs only when it DESTROYS an object (the WallEnemy climbable wall, which this
+                // path would otherwise leave switched off - see RestoreClimbableWall).
+                DeactivateDeadEnemy(enemy);
             }
         }
 
@@ -5805,7 +5809,84 @@ namespace Blasphemous.Multiplayer.Client
             // NOT Destroy: see above. SetActive(false) is enough for everything the destroy was for,
             // and it is the difference between a session that continues and one that ends with the
             // player unable to press a key.
-            if (enemy != null && enemy.gameObject != null && enemy.gameObject.activeSelf)
+            //
+            // With ONE consequence that is not free, and is paid here: a deactivated object is never
+            // destroyed, so anything the game only repairs in OnDestroy is never repaired. The
+            // WallEnemy's climbable wall is the case that was measured; DeactivateDeadEnemy runs that
+            // repair before switching the object off.
+            DeactivateDeadEnemy(enemy);
+        }
+
+        /// <summary>
+        /// Gives back what a <c>WallEnemy</c> took away, at the moment the mod takes it out of the
+        /// scene.
+        ///
+        /// THE GAME'S WHOLE REPAIR IS ONE PLACE, and it is not a method of ours
+        /// (<c>Gameplay.GameControllers.Enemies.WallEnemy\WallEnemy.cs</c>):
+        /// <code>
+        ///   :51-58  OnTriggerEnter2D  -> ClimbableWall = other.gameObject; SetActive(false)
+        ///                               (the enemy ITSELF is the obstacle: entering its wall
+        ///                                switches the climb OFF)
+        ///   :60-66  OnDestroy         -> ClimbableWall.SetActive(true)   &lt;- the ONLY repair
+        /// </code>
+        ///
+        /// ON THE OWNER NOTHING IS MISSING: the death animation ends in
+        /// <c>WallEnemyDeathBehaviour.OnStateExit</c>, which calls <c>Object.Destroy</c>, and that is
+        /// what makes <c>OnDestroy</c> arrive.
+        ///
+        /// ON THE PEER IT NEVER ARRIVES: the mod removes the corpse with <c>SetActive(false)</c> and
+        /// never with <c>Destroy</c> (docs\KNOWN_BUGS.md §1 - Destroy ends the session, and that
+        /// decision is not reopened here). A deactivated object is NOT destroyed: <c>OnDisable</c>
+        /// runs, <c>OnDestroy</c> does not. So the wall stays switched off, and the only other thing
+        /// that would destroy the enemy is the room being reloaded - which is exactly the reported
+        /// symptom: the body remains and the wall cannot be climbed until the player leaves the room.
+        ///
+        /// So the one repair is run from here, on the peer, at the moment the enemy leaves the scene -
+        /// the same moment the owner repairs it.
+        ///
+        /// IDEMPOTENT, like the game's own: not an enemy, not a WallEnemy, no wall ever recorded, wall
+        /// already on - each is a silent return, and <c>SetActive(true)</c> on something already on
+        /// changes nothing. Called twice, or called on the owner where OnDestroy may still arrive
+        /// later, it is harmless.
+        /// </summary>
+        private static void RestoreClimbableWall(Enemy enemy)
+        {
+            WallEnemy wallEnemy = enemy as WallEnemy;
+            if (wallEnemy == null)
+                return;
+
+            GameObject climbableWall = wallEnemy.ClimbableWall;
+            if (climbableWall == null || climbableWall.activeSelf)
+                return;
+
+            climbableWall.SetActive(true);
+
+            // The health path forgets the id before the object is switched off, so the id can be
+            // empty here: the object's own name is always there.
+            string id = IdOf(enemy);
+            string chi = string.IsNullOrEmpty(id) ? enemy.name : FullId(id);
+
+            ModLog.Info($"[Parete] {chi} riaccesa: sul peer il corpo esce di scena con " +
+                        "SetActive(false), quindi OnDestroy - l'unico posto che la ripara - non arriva mai");
+        }
+
+        /// <summary>
+        /// Takes a dead enemy out of the scene, in the only order that loses nothing: first the
+        /// repairs the game performs ONLY when it destroys the object (<see cref="RestoreClimbableWall"/>),
+        /// then <c>SetActive(false)</c>.
+        ///
+        /// Both paths that remove a corpse on the peer go through here - the synced health and the
+        /// death announcement - so the next destroy-only repair is written once, not twice, and no
+        /// caller can forget it.
+        /// </summary>
+        private static void DeactivateDeadEnemy(Enemy enemy)
+        {
+            if (enemy == null || enemy.gameObject == null)
+                return;
+
+            RestoreClimbableWall(enemy);
+
+            if (enemy.gameObject.activeSelf)
                 enemy.gameObject.SetActive(false);
         }
 
