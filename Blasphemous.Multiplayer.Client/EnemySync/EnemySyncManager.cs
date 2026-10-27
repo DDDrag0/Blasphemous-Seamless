@@ -3597,9 +3597,9 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
-        /// Points an OWNED enemy at whichever player is closer, so its own AI can turn and attack
-        /// towards the other player. Runs only on the simulating machine; the position and animation
-        /// are already synced.
+        /// Points an OWNED enemy at whichever player is meaningfully closer, so its own AI can turn
+        /// and attack towards the other player. Runs only on the simulating machine; the position and
+        /// animation are already synced.
         ///
         /// NOTE: it is false that "the other player takes damage through the game's local pipeline".
         /// Each machine damages its OWN Penitent; the only path across the two machines is the
@@ -3607,6 +3607,11 @@ namespace Blasphemous.Multiplayer.Client
         ///
         /// The proxy is positioned here, in the same pass, so the vision linecast tests a collider
         /// where the other player actually is.
+        ///
+        /// ⚠ EXPERIMENTAL: the target now changes only with the same 2.5-unit margin the ownership
+        /// uses. A bare "who is nearer" wrote Target back and forth between the two players and made
+        /// the enemy spin. Revert with <c>git revert</c> of the commit that introduced this band if
+        /// the game shows enemies ignoring a player who has genuinely come closer.
         /// </summary>
         private static void ApplyAggroTarget(Enemy enemy, string id)
         {
@@ -3644,9 +3649,24 @@ namespace Blasphemous.Multiplayer.Client
                 GameObject proxy = RemoteTargetProxy();
                 proxy.transform.position = new Vector3(remotePos.x, remotePos.y, local.transform.position.z);
 
-                float localDistance = Vector2.Distance(enemy.transform.position, local.transform.position);
-                float remoteDistance = Vector2.Distance(enemy.transform.position, remotePos);
-                if (remoteDistance < localDistance)
+                // ⚠ EXPERIMENTAL (see REFERTO-T14-V2-E-DESYNC.md §"③"): THE BAND IS BACK.
+                //
+                // This used to be a bare `remoteDistance < localDistance`. Two players a couple of
+                // units apart from each other are, from the enemy's point of view, at almost the
+                // same distance - and the two numbers are measured on this machine only, jog by a
+                // fraction every frame, and therefore swap places constantly. Every swap rewrote
+                // Enemy.Target, and EnemyBehaviour.LookAtTarget turns the sprite to whatever Target
+                // says (its own throttle is 0: a field that is never assigned), so the enemy turned
+                // towards one player and then the other, many times a second, with no relation to
+                // either player's aggro range - this method only asks "who is NEARER", it never
+                // asks "is anybody near enough to notice".
+                //
+                // The margin is not a new invention: it is OWNER_DISTANCE_MARGIN, 2.5 units, the
+                // same dead zone that already stops the two machines TRADING the enemy. Reusing the
+                // very same predicate (PeerIsCloser) keeps one number and one rule for both
+                // decisions, which is why this is small enough to be worth doing blind: the enemy
+                // keeps its target until the other player is MEANINGFULLY closer.
+                if (PeerIsCloser(enemy))
                     wanted = proxy;
             }
             else if (_remoteTargetProxy != null && enemy.Target == _remoteTargetProxy && AnyRemoteTargetAlive())
