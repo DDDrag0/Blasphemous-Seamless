@@ -123,6 +123,17 @@ namespace Blasphemous.Multiplayer.Client
         /// </summary>
         private static bool _applyingFromWire;
 
+        /// <summary>
+        /// READ-ONLY view of the reentrancy guard, for the <c>[Proj]</c> marker (NU4a). It answers one
+        /// question the line has to carry: was this projectile born HERE (the local game created it)
+        /// or is it a copy that exists because the other machine announced it? Nothing is written and
+        /// no decision is taken on it.
+        /// </summary>
+        internal static bool ApplyingFromWire
+        {
+            get { return _applyingFromWire; }
+        }
+
         private static float _catalogAt = -1000f;
         private static bool _catalogHasNames;
         private static string _catalogLogged = string.Empty;

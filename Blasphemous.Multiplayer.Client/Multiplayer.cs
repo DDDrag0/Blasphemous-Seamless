@@ -121,6 +121,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // stood for are counted here. Zero is a result too - it says no puppet threw this session.
         try { ModLog.Info("[Vaso] " + VasoGuard.Summary()); } catch { }
 
+        // And for NU4a: the [Proj] samples are rate-limited per projectile, so the births, the
+        // verdicts ("si-muove" / "fermo") and the lines dropped by the cap are counted here.
+        try { ModLog.Info("[Proj] " + ProjectileProbe.Summary()); } catch { }
+
         DeathCorpseFollow.Reset();
     }
 
@@ -153,6 +157,9 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // EffectRelay reopens its state for the new scene. No Harmony target here; the relay is a
         // single postfix on PoolManager.ReuseObject.
         EffectRelay.LevelLoaded(newLevel);
+
+        // NU4a: every projectile of the previous scene is gone. No decision, only the [Proj] table.
+        ProjectileProbe.LevelLoaded();
 
         EnemySyncManager.LevelLoaded(newLevel);
         CurrentlyInLevel = newLevel != "MainMenu";
@@ -215,6 +222,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
 
         // EffectRelay arms and refreshes its name→prefab catalog once the boss exists.
         EffectRelay.Tick();
+
+        // NU4a: the projectile position marker. Read-only, rate-limited (2 lines/s per projectile);
+        // it exists because "does the projectile move?" had NO answer in the log.
+        ProjectileProbe.Tick();
 
         CutsceneProbe.Tick();
 
