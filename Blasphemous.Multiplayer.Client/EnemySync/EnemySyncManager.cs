@@ -4362,6 +4362,16 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
+        /// Read-only accessor for the [Anim] filo marker (③-bis), which lives in its own file: it has
+        /// to name an enemy exactly as the <c>[EnemyAnim]</c> lines do, or the two cannot be joined.
+        /// Same formatting, no second copy of the rule.
+        /// </summary>
+        internal static string ShortIdOf(string id)
+        {
+            return string.IsNullOrEmpty(id) ? "?" : ShortId(id);
+        }
+
+        /// <summary>
         /// The id in full. ShortId collapses every enemy in a room to "scene@name"; the position is
         /// what makes each unique. <c>ShortId</c> is not changed because nine existing lines use it
         /// and are compared against sessions that were logged with it.
@@ -5864,6 +5874,13 @@ namespace Blasphemous.Multiplayer.Client
                 if (known && previous == stateHash)
                     continue;
 
+                // ③-bis — READ ONLY. Attribution of the transition that is about to be reported: did
+                // the state the Animator entered correspond to one the wire asked for, or did the
+                // puppet go where nobody sent it? The second criterion (`durata<0,10 s`) is measured on
+                // THIS population, so this is the line that says whose churn it is. No decision is
+                // taken here; the criterion is declared in AnimWireWitness, before the data exists.
+                AnimWireWitness.NoteTransition(enemy, id, previous, stateHash, durata, IsPuppet(enemy));
+
                 Vector3 p = enemy.transform.position;
                 ModLog.Info($"[EnemyAnim] {ShortId(id)} {previous} -> {stateHash} " +
                             $"avvio={animTime:F2} uscita={lastSample:F2} durata={durata:F2} appl=gioco " +
@@ -6020,6 +6037,12 @@ namespace Blasphemous.Multiplayer.Client
 
             string id = IdOf(enemy);
             bool tracked = id.Length > 0;
+
+            // ③-bis — READ ONLY. The state the wire is asking for, recorded BEFORE the latch decides
+            // anything, so "does the to change at every packet, or does it come back?" has an answer
+            // in the log instead of being inferred. Writes nothing into the game and nothing into the
+            // decision below: ③'s rule is not touched (see AnimWireWitness for the declared criterion).
+            AnimWireWitness.NoteRequest(enemy, id, stateHash);
 
             AnimLatch latch = null;
             if (tracked)

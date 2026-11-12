@@ -125,6 +125,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // verdicts ("si-muove" / "fermo") and the lines dropped by the cap are counted here.
         try { ModLog.Info("[Proj] " + ProjectileProbe.Summary()); } catch { }
 
+        // ③-bis: the [Anim] filo lines are rate-limited per enemy, so the session totals that decide
+        // the second criterion (corteDalFilo against corteDalPuppet) go in the tail of the log.
+        try { ModLog.Info("[Anim] " + AnimWireWitness.Summary()); } catch { }
+
         DeathCorpseFollow.Reset();
     }
 
@@ -160,6 +164,9 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
 
         // NU4a: every projectile of the previous scene is gone. No decision, only the [Proj] table.
         ProjectileProbe.LevelLoaded();
+
+        // ③-bis: the per-enemy [Anim] filo counters belong to the scene that just closed.
+        AnimWireWitness.LevelLoaded();
 
         EnemySyncManager.LevelLoaded(newLevel);
         CurrentlyInLevel = newLevel != "MainMenu";
