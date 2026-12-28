@@ -59,8 +59,10 @@ namespace Blasphemous.Multiplayer.Client
     ///   primo-movimento  one line, the first frame in which velocity or position is no longer the
     ///                    birth value - this is the "the velocity arrives after Shoot returns" moment
     ///   samples          every 0.5 s at most, so "does it move" has an answer over time
-    ///   dopo=&lt;N&gt;s       one line, MANDATORY, at <c>AFTER_SECONDS</c>: it carries
-    ///                    <c>esito=si-muove|fermo</c>, the verdict the question asks for
+    ///   dopo=&lt;N&gt;s       one line at <c>AFTER_SECONDS</c> (0.2 s since NU4b): it carries
+    ///                    <c>esito=si-muove|fermo</c>, the verdict the question asks for. A copy
+    ///                    retired before that gets the same verdict on its <c>alla-fine</c> line,
+    ///                    so a short-lived jar (the owner's too) is still judged
     ///   fine             one line, when the copy is destroyed or goes back to the pool
     /// </summary>
     [HarmonyPatch(typeof(PoolManager), nameof(PoolManager.ReuseObject))]
@@ -86,8 +88,13 @@ namespace Blasphemous.Multiplayer.Client
         /// <summary>Seconds between two samples of the same projectile (2 lines per second).</summary>
         private const float SAMPLE_SECONDS = 0.5f;
 
-        /// <summary>When the mandatory "does it move?" line is due, measured from the birth.</summary>
-        private const float AFTER_SECONDS = 1.0f;
+        /// <summary>
+        /// When the "does it move?" line is due, measured from the birth. NU4b: lowered from 1.0 s
+        /// because a jar is often retired in 0.2-0.4 s - the owner too - and the 1.0 s verdict was
+        /// lost for every one of them. A flight that ends before this still gets its verdict at
+        /// the end (EmitVerdict on Gone).
+        /// </summary>
+        private const float AFTER_SECONDS = 0.2f;
 
         /// <summary>Distance from the birth point that counts as "moved", in world units.</summary>
         private const float MOVED_UNITS = 0.5f;
@@ -369,6 +376,26 @@ namespace Blasphemous.Multiplayer.Client
                 string reason;
                 if (Gone(record, out reason))
                 {
+                    // NU4b: judge the flight even when the game retires the copy before
+                    // AFTER_SECONDS. This is the same criterion (distance from birth > MOVED_UNITS),
+                    // read where the jar actually ends instead of never being read.
+                    if (!record.After)
+                    {
+                        Vector3 finalPosition = record.Birth;
+                        try
+                        {
+                            if (record.Go != null)
+                                finalPosition = record.Go.transform.position;
+                        }
+                        catch (Exception)
+                        {
+                            finalPosition = record.Birth;
+                        }
+
+                        EmitVerdict(record, finalPosition,
+                                    $"alla-fine (vissuto={F(Time.time - record.BirthAt)}s)");
+                    }
+
                     _lines++;
                     Write(record, "fine (" + reason + ")");
                     _fini++;
@@ -391,16 +418,7 @@ namespace Blasphemous.Multiplayer.Client
 
                 if (!record.After && Time.time - record.BirthAt >= AFTER_SECONDS)
                 {
-                    record.After = true;
-
-                    bool moves = moved > MOVED_UNITS;
-                    if (moves)
-                        _siMuove++;
-                    else
-                        _fermo++;
-
-                    _lines++;
-                    Write(record, $"dopo={F(AFTER_SECONDS)}s esito={(moves ? "si-muove" : "fermo")}");
+                    EmitVerdict(record, position, $"dopo={F(AFTER_SECONDS)}s");
                 }
 
                 if (Time.time - record.LastSample >= SAMPLE_SECONDS && SampleBudget())
@@ -410,6 +428,29 @@ namespace Blasphemous.Multiplayer.Client
                     Write(record, "campione");
                 }
             }
+        }
+
+        /// <summary>
+        /// NU4b — the one verdict, shared by the timed line and the at-death line: "moved" means
+        /// more than MOVED_UNITS from the birth point. Missing it would either double-count a
+        /// projectile (timed AND at death) or lose the jar that dies before AFTER_SECONDS.
+        /// </summary>
+        private static void EmitVerdict(Record record, Vector3 position, string label)
+        {
+            if (record == null || record.After)
+                return;
+
+            record.After = true;
+
+            float moved = Vector3.Distance(position, record.Birth);
+            bool moves = moved > MOVED_UNITS;
+            if (moves)
+                _siMuove++;
+            else
+                _fermo++;
+
+            _lines++;
+            Write(record, label + " esito=" + (moves ? "si-muove" : "fermo"));
         }
 
         private static bool Gone(Record record, out string reason)

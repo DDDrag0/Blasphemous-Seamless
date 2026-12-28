@@ -33,9 +33,10 @@ namespace Blasphemous.Multiplayer.Client
         /// Parameter names must exactly match the original signature for Harmony injection.
         /// </summary>
         [HarmonyPostfix]
-        private static void Postfix(GameObject prefab, Vector3 position, Quaternion rotation)
+        private static void Postfix(GameObject prefab, Vector3 position, Quaternion rotation,
+                                    PoolManager.ObjectInstance __result)
         {
-            EffectRelay.OnPoolSpawn(prefab, position, rotation);
+            EffectRelay.OnPoolSpawn(prefab, position, rotation, __result);
         }
     }
 
@@ -153,6 +154,28 @@ namespace Blasphemous.Multiplayer.Client
         private static int _unresolvedCount;
         private static int _braked;
 
+        /// <summary>
+        /// NU4b — a projectile born from the pool is announced ONE LateUpdate later.
+        ///
+        /// WHY. <c>PoolManager.ReuseObject</c> returns the copy with <c>velocity = (0, 0)</c>;
+        /// <c>BossStraightProjectileAttack.Shoot</c> / <c>JarThrowerAnimator.ThrowJar</c> call
+        /// <c>StraightProjectile.Init(direction, speed)</c> right after, and that is what writes
+        /// <c>velocity</c>. Sending inside the pool postfix therefore sent the only thing that was
+        /// known at birth (prefab + position + rotZ) and the receiver's copy never moved. Reading the
+        /// velocity on the NEXT <c>Tick</c> (LateUpdate, after every Update of this frame) gets the
+        /// value <c>Init</c> left there, with no new Harmony patch and with the same packet.
+        /// Weapons (no Projectile component) are still sent immediately.
+        /// </summary>
+        private sealed class PendingProjectile
+        {
+            public string Name;
+            public Vector3 Position;
+            public float RotZ;
+            public Projectile Projectile;
+        }
+
+        private static readonly List<PendingProjectile> _pendingProjectiles = new List<PendingProjectile>();
+
         private static readonly Dictionary<string, int> _bySource = new Dictionary<string, int>();
         private static readonly Dictionary<string, int> _namesBySource = new Dictionary<string, int>();
 
@@ -188,6 +211,7 @@ namespace Blasphemous.Multiplayer.Client
                 _sendWindowAt = -1000f;
                 _applyingFromWire = false;
                 _penitentHarvested = false;
+                _pendingProjectiles.Clear();
 
                 _sends = 0;
                 _instantiated = 0;
@@ -221,6 +245,8 @@ namespace Blasphemous.Multiplayer.Client
         {
             try
             {
+                FlushPendingProjectiles();
+
                 if (!_inLevel)
                     return;
 
@@ -239,7 +265,8 @@ namespace Blasphemous.Multiplayer.Client
         /// <summary>
         /// Invoked locally on PoolManager.ReuseObject. Evaluates and potentially broadcasts the instantiation.
         /// </summary>
-        internal static void OnPoolSpawn(GameObject prefab, Vector3 position, Quaternion rotation)
+        internal static void OnPoolSpawn(GameObject prefab, Vector3 position, Quaternion rotation,
+                                         PoolManager.ObjectInstance instance = null)
         {
             try
             {
@@ -268,17 +295,88 @@ namespace Blasphemous.Multiplayer.Client
                 if (Braked(name))
                     return;
 
-                byte[] payload = BuildPayload(name, position, rotation.eulerAngles.z);
-                Main.Multiplayer.NetworkManager.SendAttackPayload(payload);
+                // NU4b: a projectile's velocity arrives after the pool call (Init). Hold the send
+                // until the next Tick, when the live copy can be read; it goes out with vel below.
+                Projectile projectile = ProjectileOf(instance);
+                if (projectile != null)
+                {
+                    _pendingProjectiles.Add(new PendingProjectile
+                    {
+                        Name = name,
+                        Position = position,
+                        RotZ = rotation.eulerAngles.z,
+                        Projectile = projectile
+                    });
+                    return;
+                }
 
-                _sends++;
-                ModLog.Info($"{Marker} {VerbSend} n={_sends} prefab=\"{name}\" pos={Pos(position)} " +
-                            $"rotZ={F(rotation.eulerAngles.z)} (Attack channel, type " +
-                            $"{(byte)AttackType.CoopEffectRelay})");
+                Send(name, position, rotation.eulerAngles.z, Vector2.zero);
             }
             catch (Exception e)
             {
                 Fail("OnPoolSpawn", e);
+            }
+        }
+
+        /// <summary>
+        /// NU4b — sends the pending projectile births, each carrying the velocity the live copy has
+        /// NOW (after Init). A pending copy that disappeared in the meantime is sent with zero
+        /// velocity, i.e. the old birth-only behaviour, never dropped from the counter.
+        /// </summary>
+        private static void FlushPendingProjectiles()
+        {
+            if (_pendingProjectiles.Count == 0)
+                return;
+
+            for (int i = 0; i < _pendingProjectiles.Count; i++)
+            {
+                PendingProjectile pending = _pendingProjectiles[i];
+                Vector2 velocity = Vector2.zero;
+                try
+                {
+                    if (pending.Projectile != null)
+                        velocity = pending.Projectile.velocity;
+                }
+                catch (Exception)
+                {
+                    velocity = Vector2.zero;
+                }
+
+                Send(pending.Name, pending.Position, pending.RotZ, velocity);
+            }
+
+            _pendingProjectiles.Clear();
+        }
+
+        private static void Send(string name, Vector3 position, float rotZ, Vector2 velocity)
+        {
+            byte[] payload = BuildPayload(name, position, rotZ, velocity);
+            Main.Multiplayer.NetworkManager.SendAttackPayload(payload);
+
+            _sends++;
+            ModLog.Info($"{Marker} {VerbSend} n={_sends} prefab=\"{name}\" pos={Pos(position)} " +
+                        $"rotZ={F(rotZ)} vel=({F(velocity.x)}, {F(velocity.y)}) (Attack channel, type " +
+                        $"{(byte)AttackType.CoopEffectRelay})");
+        }
+
+        /// <summary>NU4b — the live copy's Projectile component, if this prefab carries one.</summary>
+        private static Projectile ProjectileOf(PoolManager.ObjectInstance instance)
+        {
+            try
+            {
+                GameObject go = instance != null ? instance.GameObject : null;
+                if (go == null)
+                    return null;
+
+                Projectile projectile = go.GetComponent<Projectile>();
+                if (projectile == null)
+                    projectile = go.GetComponentInChildren<Projectile>(true);
+
+                return projectile;
+            }
+            catch (Exception)
+            {
+                return null;
             }
         }
 
@@ -360,6 +458,17 @@ namespace Blasphemous.Multiplayer.Client
                 float y = BitConverter.ToSingle(data, index + 4);
                 float z = BitConverter.ToSingle(data, index + 8);
                 float rotZ = BitConverter.ToSingle(data, index + 12);
+
+                // NU4b — optional trailing velocity: [vx][vy] after the 16 historical bytes. An
+                // older sender has no such bytes and yields (0, 0), which is exactly the previous
+                // behaviour; an older receiver ignores the extra bytes. PROTOCOL_VERSION stays 11.
+                Vector2 velocity = Vector2.zero;
+                int velocityIndex = index + 16;
+                if (data.Length >= velocityIndex + 8)
+                {
+                    velocity = new Vector2(BitConverter.ToSingle(data, velocityIndex),
+                                           BitConverter.ToSingle(data, velocityIndex + 4));
+                }
 
                 if (string.IsNullOrEmpty(name))
                 {
@@ -455,11 +564,13 @@ namespace Blasphemous.Multiplayer.Client
                 }
 
                 Note(name, position);
+                ApplyProjectileVelocity(instance, velocity);
 
                 _instantiated++;
                 ModLog.Info($"{Marker} {VerbInstantiate} prefab=\"{name}\" pos={Pos(position)} " +
                             $"rotZ={F(rotZ)} da={senderName} (local copy from pool: effect now belongs " +
-                            $"to THIS machine; istanziati={_instantiated})");
+                            $"to THIS machine; istanziati={_instantiated}; " +
+                            $"vel=({F(velocity.x)}, {F(velocity.y)}))");
             }
             catch (Exception e)
             {
@@ -468,13 +579,60 @@ namespace Blasphemous.Multiplayer.Client
             }
         }
 
-        private static byte[] BuildPayload(string name, Vector3 position, float rotZ)
+        /// <summary>
+        /// NU4b — writes the velocity the copy on the receiver must have to move like the owner's.
+        ///
+        /// The prefab is the same on both machines, so the same entry point the owner's game uses is
+        /// called here: <c>StraightProjectile.Init(direction, speed)</c> (sets velocity =
+        /// direction.normalized * speed, and orients if the prefab asks). The other Projectile
+        /// subtypes that inherit from StraightProjectile go through their own Init as well; a plain
+        /// Projectile gets the field directly. Zero velocity (a weapon, or a copy already gone) is
+        /// left alone: the previous birth-only copy did not move either.
+        /// </summary>
+        private static void ApplyProjectileVelocity(PoolManager.ObjectInstance instance, Vector2 velocity)
+        {
+            try
+            {
+                if (velocity.sqrMagnitude <= 0.0001f)
+                    return;
+
+                GameObject go = instance != null ? instance.GameObject : null;
+                if (go == null)
+                    return;
+
+                Projectile projectile = go.GetComponent<Projectile>();
+                if (projectile == null)
+                    projectile = go.GetComponentInChildren<Projectile>(true);
+                if (projectile == null)
+                    return;
+
+                StraightProjectile straight = projectile as StraightProjectile;
+                if (straight != null)
+                {
+                    straight.Init(new Vector3(velocity.x, velocity.y, 0f), velocity.magnitude);
+                }
+                else
+                {
+                    // HomingProjectile / CurvedProjectile / SplineFollowingProjectile have their own
+                    // Init signatures and own target state; the one datum the wire can carry is the
+                    // velocity field, so this is what is restored.
+                    projectile.velocity = velocity;
+                }
+            }
+            catch (Exception e)
+            {
+                // A velocity copy that fails must not lose the visual copy that already exists.
+                Fail("ApplyProjectileVelocity", e);
+            }
+        }
+
+        private static byte[] BuildPayload(string name, Vector3 position, float rotZ, Vector2 velocity)
         {
             byte[] nameBytes = Encoding.UTF8.GetBytes(name);
             if (nameBytes.Length > 255)
                 Array.Resize(ref nameBytes, 255);
 
-            byte[] payload = new byte[2 + nameBytes.Length + 16];
+            byte[] payload = new byte[2 + nameBytes.Length + 24];
 
             payload[0] = (byte)AttackType.CoopEffectRelay;
             payload[1] = (byte)nameBytes.Length;
@@ -485,6 +643,9 @@ namespace Blasphemous.Multiplayer.Client
             Buffer.BlockCopy(BitConverter.GetBytes(position.y), 0, payload, index + 4, 4);
             Buffer.BlockCopy(BitConverter.GetBytes(position.z), 0, payload, index + 8, 4);
             Buffer.BlockCopy(BitConverter.GetBytes(rotZ), 0, payload, index + 12, 4);
+            // NU4b: velocity x,y as two trailing floats
+            Buffer.BlockCopy(BitConverter.GetBytes(velocity.x), 0, payload, index + 16, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(velocity.y), 0, payload, index + 20, 4);
 
             return payload;
         }
