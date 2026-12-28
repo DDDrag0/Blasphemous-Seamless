@@ -8,6 +8,8 @@ using Gameplay.GameControllers.Penitent.Attack;
 using Gameplay.GameControllers.Enemies.Framework.IA;
 using Gameplay.GameControllers.Enemies.WaxCrawler;
 using Gameplay.GameControllers.Enemies.WallEnemy;
+using Gameplay.GameControllers.Enemies.Swimmer;
+using Gameplay.GameControllers.Enemies.Swimmer.AI;
 using Gameplay.GameControllers.Bosses.BossFight;
 using Tools.Level.Layout;
 using Framework.Managers;
@@ -1812,6 +1814,10 @@ namespace Blasphemous.Multiplayer.Client
         private static void ResumeEnemy(Enemy enemy, string reason = null)
         {
             _puppetEnemies.Remove(enemy);
+            // T3: the wire stops driving visibility the moment this machine owns the enemy again;
+            // the game's own SwimmerBehaviour takes over, so the latch must be re-asserted from
+            // scratch the next time the enemy becomes a puppet.
+            _swimmerVisibleSynced.Remove(enemy);
             ThawPhysics(enemy);
             ResumeStateMachines(enemy);
 
@@ -2120,6 +2126,8 @@ namespace Blasphemous.Multiplayer.Client
             _frozenGravityScale.Clear();
             _frozenStateMachines.Clear();
             _frozenCollision.Clear();
+            _swimmerVisibleSynced.Clear();
+            _swimmerVisibilityLog.Clear();
             _bossIds.Clear();
             _bossKillsApplied.Clear();
             _bossDeathsApplied.Clear();
@@ -5459,6 +5467,7 @@ namespace Blasphemous.Multiplayer.Client
             if (enemy != null)
             {
                 _registered.Remove(enemy);
+                _swimmerVisibleSynced.Remove(enemy);
 
                 // The instance keeps its id on purpose: the object can outlive its tracking for a
                 // moment while it dies, and the next scan would otherwise give it a NEW id and
@@ -5683,6 +5692,11 @@ namespace Blasphemous.Multiplayer.Client
                 // would have triggered - attacks, hurt, death - has to come from here. Deliberately
                 // narrow: only the state is forced, never the whole animation graph.
                 ApplyAnimation(enemy, animState, animTime);
+                // T3 — the Swimmer's visibility travels with the animation state: the state the
+                // owner is in (already synced by the line above) decides whether it is above
+                // ground or underground, and the puppet's sprite follows it. See
+                // ApplySwimmerVisibility.
+                ApplySwimmerVisibility(enemy, animState);
 
                 // Facing is part of the state, not a decoration: the game only calls SetOrientation
                 // from the behaviour tree, which is paused here, so without this the enemy would
@@ -6110,6 +6124,14 @@ namespace Blasphemous.Multiplayer.Client
         private const int ANIM_STATE_IDLE = 2081823275;  // "Idle"
 
         /// <summary>
+        /// T3 — the Swimmer's ONLY underground clip, as the game hashes it ("Underground_move",
+        /// read from the running game and resolved to its name by the [AnimName] marker in the
+        /// session-6 log). Written as a literal for the same reason as Idle/Walk above: the hash
+        /// comes from the game, reproducing it with a second hash function could disagree.
+        /// </summary>
+        private const int ANIM_STATE_SWIMMER_UNDERGROUND = 1494116855;
+
+        /// <summary>
         /// The bool the controller actually uses to choose between walking and standing still.
         ///
         /// Walk and Idle are NOT selected by playing a state: the controller selects them from this
@@ -6259,6 +6281,197 @@ namespace Blasphemous.Multiplayer.Client
             // beginning. That was the second half of the sliding.
             float time = normalizedTime - Mathf.Floor(normalizedTime);
             animator.Play(stateHash, 0, time);
+        }
+
+        // ============================================================================================
+        // T3 — THE SWIMMER'S VISIBILITY IS SYNCHRONISED, NOT THE AI.
+        //
+        // THE DEFECT, MEASURED (session 6, host G2 = puppet, client Drago = owner):
+        //   G2 [Sprite] puppet senza sprite: sp|D02Z01S05|SPAWN|-381.00|76.00 tipo=Swimmer ... alpha=0.00
+        //   Drago [DannoSprite] da=UndergroundSwimmer sprite=True alpha=1.00 ... visibile=True
+        // while the puppet was animating the SAME chain and standing at the SAME positions.
+        //
+        // WHY. Visibility is not animation: SwimmerBehaviour.OnUpdate decides it from the owner's
+        // target distance and calls SetVisible -> SwimmerAnimatorInyector.SpriteVisible (a DOFade
+        // on SpriteRenderer.color.a). PauseEnemy disables that behaviour on the puppet, so the
+        // fade never runs there and alpha stays at whatever the last LOCAL simulation left: 0.00
+        // after having been hidden, 1.00 at the second entry. The range decision is the game's
+        // and is NOT touched here.
+        //
+        // THE ROAD. The owner's animation state is already on the wire and already applied to the
+        // puppet. A Swimmer is hidden exactly while it is underground, and its only underground
+        // state is "Underground_move"; every emergence state (jump_rising, jump_ascendingLoop,
+        // jump_maxHeight, jump_descendingLoop, jump_burial) belongs to a visible Swimmer. So the
+        // state the owner is in decides the target alpha, and the puppet calls the SAME fade the
+        // game calls (SwimmerAnimatorInyector.SpriteVisible, public), without enabling the
+        // behaviour or its tree.
+        //
+        // THE GAME'S OWN LATCH. SwimmerBehaviour.SetVisible only fades when its private
+        // IsVisible flag flips, and that flag is what will decide again when the game resumes
+        // simulating this enemy. The flag is therefore kept equal to what we imposed (private
+        // setter, reflection, as elsewhere in this file). The private SetVisible itself is NOT
+        // called: on hide it passes OnBecomeInvisible as the fade callback, which rewrites
+        // transform.position.x to Swimmer.StartPoint.x; on a puppet that fights the position
+        // interpolation, and visibility must not move the body.
+        //
+        // WHY A LATCH OF OUR OWN. "IsVisible == wanted" is not enough: the measured puppet had
+        // alpha=0.00 while the flag could still say visible, and trusting the flag would leave it
+        // invisible forever. The first packet of every puppet period always applies the target;
+        // after that only a change does. The latch is dropped when the enemy is given back to the
+        // game (ResumeEnemy) and on level load.
+        //
+        // No protocol byte, no Harmony target, no game AI woken.
+        // ============================================================================================
+
+        /// <summary>Per-enemy latch: the visibility last imposed on this puppet by the wire.</summary>
+        private static readonly Dictionary<Enemy, bool> _swimmerVisibleSynced = new Dictionary<Enemy, bool>();
+
+        /// <summary>
+        /// Private setter of <c>SwimmerBehaviour.IsVisible</c>, resolved once. Unavailable is a
+        /// permanent state only for this session (the game assembly is fixed at runtime).
+        /// </summary>
+        private static MethodInfo _swimmerIsVisibleSetter;
+        private static bool _swimmerIsVisibleSetterUnavailable;
+
+        /// <summary>Per-enemy rate limit of the [Sprite] visibility line (a Swimmer cycles at most
+        /// once per emergence/burial, but a broken wire could flap; the log stays readable).</summary>
+        private const float SWIMMER_VISIBILITY_LOG_COOLDOWN = 2f;
+
+        private static readonly Dictionary<string, SwimmerVisibilityLog> _swimmerVisibilityLog =
+            new Dictionary<string, SwimmerVisibilityLog>();
+
+        /// <summary>Visibility changes applied this session: a zero proves the path never ran.</summary>
+        private static int _swimmerVisibilityApplied;
+
+        private class SwimmerVisibilityLog
+        {
+            public float Last;
+            public int Count;
+            public int Silent;
+        }
+
+        /// <summary>
+        /// T3 — applies the visibility the owner's state implies to a Swimmer puppet. Runs on every
+        /// remote-owned update, but writes only on the first packet of a puppet period and when the
+        /// target flips. Never throws: a cosmetic alpha must not cancel a packet that also carries
+        /// position, life and orientation.
+        /// </summary>
+        private static void ApplySwimmerVisibility(Enemy enemy, int stateHash)
+        {
+            if (stateHash == 0)
+                return;
+
+            try
+            {
+                Swimmer swimmer = enemy as Swimmer;
+                if (swimmer == null)
+                    return;
+
+                SwimmerBehaviour behaviour = swimmer.Behaviour;
+                if (behaviour == null || swimmer.AnimatorInjector == null)
+                    return;
+
+                bool visible = stateHash != ANIM_STATE_SWIMMER_UNDERGROUND;
+
+                bool previous;
+                bool known = _swimmerVisibleSynced.TryGetValue(enemy, out previous);
+                if (known && previous == visible)
+                    return;
+
+                float alphaBefore = -1f;
+                SpriteRenderer sprite = enemy.GetComponentInChildren<SpriteRenderer>();
+                if (sprite != null)
+                    alphaBefore = sprite.color.a;
+
+                // The game's own fade (0.5 s, the same duration SetVisible uses), WITHOUT the
+                // hide callback that would move the puppet back to its StartPoint.
+                swimmer.AnimatorInjector.SpriteVisible(visible, 0.5f);
+                _swimmerVisibleSynced[enemy] = visible;
+
+                // Keep the game's latch coherent for the handover: when this machine simulates
+                // the enemy again, SwimmerBehaviour.SetVisible starts from this value.
+                SetSwimmerIsVisible(behaviour, visible);
+
+                LogSwimmerVisibility(enemy, visible, stateHash, alphaBefore);
+            }
+            catch (Exception)
+            {
+                // Losing one alpha update is recoverable on the next packet; throwing here would
+                // cost the whole update packet.
+            }
+        }
+
+        /// <summary>Writes the private <c>SwimmerBehaviour.IsVisible</c> flag (never throws).</summary>
+        private static void SetSwimmerIsVisible(SwimmerBehaviour behaviour, bool visible)
+        {
+            if (_swimmerIsVisibleSetterUnavailable)
+                return;
+
+            try
+            {
+                if (_swimmerIsVisibleSetter == null)
+                {
+                    PropertyInfo property = typeof(SwimmerBehaviour).GetProperty("IsVisible",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                    _swimmerIsVisibleSetter = property == null ? null : property.GetSetMethod(true);
+                    if (_swimmerIsVisibleSetter == null)
+                    {
+                        _swimmerIsVisibleSetterUnavailable = true;
+                        return;
+                    }
+                }
+
+                _swimmerIsVisibleSetter.Invoke(behaviour, new object[] { visible });
+            }
+            catch (Exception)
+            {
+                _swimmerIsVisibleSetterUnavailable = true;
+            }
+        }
+
+        /// <summary>
+        /// The marker for T3: one line per visibility application, rate-limited per enemy (the
+        /// first speaks at once, then at most one per cooldown carrying how many were folded).
+        /// Never throws.
+        /// </summary>
+        private static void LogSwimmerVisibility(Enemy enemy, bool visible, int stateHash, float alphaBefore)
+        {
+            _swimmerVisibilityApplied++;
+
+            try
+            {
+                string id = IdOf(enemy);
+                if (string.IsNullOrEmpty(id))
+                    return;
+
+                SwimmerVisibilityLog record;
+                if (!_swimmerVisibilityLog.TryGetValue(id, out record))
+                {
+                    record = new SwimmerVisibilityLog();
+                    _swimmerVisibilityLog[id] = record;
+                }
+
+                record.Count++;
+
+                if (record.Count > 1 && Time.time - record.Last < SWIMMER_VISIBILITY_LOG_COOLDOWN)
+                {
+                    record.Silent++;
+                    return;
+                }
+
+                record.Last = Time.time;
+                string folded = record.Silent > 0 ? $" saltate={record.Silent}" : "";
+                record.Silent = 0;
+
+                ModLog.Info($"[Sprite] visibilita' dal filo: nemico={FullId(id)} tipo=Swimmer " +
+                            $"visibile={visible} stato={stateHash} " +
+                            $"alphaPrima={(alphaBefore < 0f ? "n/d" : alphaBefore.ToString("F2", CultureInfo.InvariantCulture))} " +
+                            $"applicazioni={record.Count}{folded} totale={_swimmerVisibilityApplied} · t={Tempo()}");
+            }
+            catch (Exception)
+            {
+                // Same rule as every other marker in this file.
+            }
         }
 
         /// <summary>
