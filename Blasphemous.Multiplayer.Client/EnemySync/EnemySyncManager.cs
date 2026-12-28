@@ -6587,8 +6587,104 @@ namespace Blasphemous.Multiplayer.Client
             if (enemy.Status.Dead)
                 return;
 
-            _damageApplied++;
-            ApplyDamage(enemy, damageAmount, damageType, damageElement, flags);
+            // ⑤ - THE SAME HIT ARRIVED ON TWO CHANNELS ON A NON-BOSS PUPPET.
+            //
+            // The owner of an enemy sends its life in EVERY update (ReceiveEnemyUpdate, 20 Hz):
+            // `senderIsTheOwner` is true on a puppet, so `enemy.SetHealth(currentLife)` already
+            // writes the health the owner has AFTER its own hit. The owner also sends this
+            // EnemyDamageRequest for the same hit. Applying both subtracts one hit twice from
+            // the puppet: the snapshot sets 86, the relay subtracts 14 again -> 72, until the
+            // next snapshot resets it. Measured in the session 1 logs (Eneen = host/owner,
+            // Drago = client/puppet, WallEnemy `-375.00|120.00`, amount 14): the owner went
+            // 90 -> 76 -> 62 -> 48; the client read the relay BEFORE values 90, 76, 48, 48, 20,
+            // i.e. a 28 drop between two relays due to the extra subtraction and stale
+            // snapshots resetting it. Same signature as the session 3 `28, 14, 0, 0`.
+            //
+            // The rule is the one of NU2 ("the owner writes the life"): on a puppet the
+            // owner's snapshot is the single writer of health. The relay keeps its only
+            // remaining job there - the reaction (hurt flash/sound/animation, sparks, blood)
+            // - and applies ZERO health change. The full hit is applied only where this
+            // machine simulates the enemy (its own health is locally produced); a BOSS keeps
+            // the relay as its health channel because its snapshot is never written every
+            // tick (only AlignBossLife, once per situation).
+            string enemyId = IdOf(enemy);
+            bool isBoss = IsBoss(enemy, enemyId);
+            bool iSimulate = IsSimulatedHere(enemy, enemyId);
+            bool reactionOnly = !isBoss && !iSimulate;
+
+            if (reactionOnly)
+                ReportRelayReactionOnly(enemy, enemyId, damageAmount);
+            else
+                _damageApplied++;
+
+            ApplyDamage(enemy, damageAmount, damageType, damageElement, flags, reactionOnly);
+        }
+
+        /// <summary>
+        /// True when this machine is the one producing the enemy's health right now: the same
+        /// record the send loop and the NU2 guard use, with the puppet set as the fallback for an
+        /// enemy that has no record yet. Mirrors `iWasSimulating` in ReceiveEnemyUpdate.
+        /// </summary>
+        private static bool IsSimulatedHere(Enemy enemy, string id)
+        {
+            EnemyState state;
+            if (!string.IsNullOrEmpty(id) && _lastSent.TryGetValue(id, out state))
+                return state.OwnedByLocal;
+
+            return !IsPuppet(enemy);
+        }
+
+        /// <summary>
+        /// ⑤ marker: the relay arrived on a non-boss puppet and was applied as reaction only.
+        /// Rate-limited per enemy (first speaks at once, then at most one line per cooldown
+        /// carrying the count). Never throws: a diagnostic must not cancel the hit reaction.
+        /// </summary>
+        private const float RELAY_REACTION_LOG_COOLDOWN = 2f;
+
+        private static readonly Dictionary<int, ReactionLog> _relayReactionLog =
+            new Dictionary<int, ReactionLog>();
+
+        private static int _relaysReactionOnly;
+
+        private class ReactionLog
+        {
+            public float Last;
+            public int Count;
+        }
+
+        private static void ReportRelayReactionOnly(Enemy enemy, string id, float amount)
+        {
+            try
+            {
+                _relaysReactionOnly++;
+
+                int key = enemy.GetInstanceID();
+                ReactionLog record;
+                if (!_relayReactionLog.TryGetValue(key, out record))
+                {
+                    if (_relayReactionLog.Count >= 128)
+                        _relayReactionLog.Clear();
+
+                    record = new ReactionLog();
+                    _relayReactionLog[key] = record;
+                }
+
+                record.Count++;
+
+                if (record.Count > 1 && Time.time - record.Last < RELAY_REACTION_LOG_COOLDOWN)
+                    return;
+
+                record.Last = Time.time;
+
+                ModLog.Info($"[DannoOwner] relay sul puppet: la vita la scrive l'owner, il colpo " +
+                            $"vale solo come reazione · nemico={FullId(id)} amount={amount:F0} " +
+                            $"vitaLocale={enemy.CurrentLife:F0} reazioni={record.Count} " +
+                            $"totale={_relaysReactionOnly} t={Tempo()}");
+            }
+            catch (Exception)
+            {
+                // Losing a line costs a measurement; throwing here would cost the hit reaction.
+            }
         }
 
         /// <summary>Called by the damage patch when a local hit is forwarded instead of applied.</summary>
@@ -7136,8 +7232,10 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         // Applies a hit through the native damage area so hurt animations, sounds and death all run.
+        // reactionOnly (⑤): the hit is replayed for its reaction only and carries ZERO damage,
+        // because on a non-boss puppet the owner's health snapshot already contains the hit.
         private static void ApplyDamage(Enemy enemy, float damageAmount, byte damageType,
-                                        byte damageElement, byte flags)
+                                        byte damageElement, byte flags, bool reactionOnly = false)
         {
             if (enemy.EntityDamageArea == null)
                 return;
@@ -7151,7 +7249,7 @@ namespace Blasphemous.Multiplayer.Client
 
             Hit hit = new Hit
             {
-                DamageAmount = damageAmount,
+                DamageAmount = reactionOnly ? 0f : damageAmount,
 
                 // The damage type and element come from the hit that actually landed, so the
                 // receiving machine picks the same reaction the attacker's machine did. They used
