@@ -1559,6 +1559,21 @@ namespace Blasphemous.Multiplayer.Client
         private static void PauseEnemy(Enemy enemy, string reason = null)
         {
             FreezePhysics(enemy);
+
+            // ③-bis — THE SECOND AI DRIVER. Stopping the NodeCanvas tree (below) is not enough:
+            // many enemies (JarThrower, NewFlagellant, Acolyte, Menina, ...) run their AI in the
+            // game's own StateMachine component, which is a separate MonoBehaviour with its own
+            // Update(). It kept calling the AnimatorInjector on a puppet (Wander -> SetBool WALK,
+            // Chase -> StopMovement + Jump -> SetTrigger JUMP, Attack -> SetTrigger JUMP +
+            // SetBool ATTACKING): the puppet wrote animation parameters and triggers on itself
+            // while the wire was asking for another state. Measured in the G2 log (JarThrower
+            // sp|D02Z01S03|SPAWN|-347.00|96.00, t=140.1-140.2): the wire asked Walk, the latch was
+            // armed for Walk from Idle, and the Animator was in 819769265 (botijera_jump_start) -
+            // no request had asked for it. Same writer at t=187.7: the wire asked Walk for 7 s and
+            // the puppet was in 631781215 (botijera_jump_ascendingLoop). One writer per body: the
+            // state machine stops with the tree and is given back exactly as found on resume.
+            PauseStateMachines(enemy);
+
             _puppetEnemies.Add(enemy);
 
             // PauseBehaviour is called UNCONDITIONALLY. The NodeCanvas tree is ticked through
@@ -1610,6 +1625,83 @@ namespace Blasphemous.Multiplayer.Client
             physics.HSpeed = 0f;
             physics.VSpeed = 0f;
             physics.GravityScale = 0f;
+        }
+
+        /// <summary>
+        /// The game's own StateMachine of a puppet, and whether it was enabled before this machine
+        /// paused it. Keyed by the ENEMY reference, not by an instance id: a destroyed enemy can
+        /// free its id for a new object, and a stale entry would then leave the new enemy's state
+        /// machine running on a puppet. Cleared on level load and when the enemy is resumed.
+        /// </summary>
+        private class FrozenStateMachine
+        {
+            public Gameplay.GameControllers.Entities.StateMachine.StateMachine Machine;
+            public bool WasEnabled;
+        }
+
+        private static readonly Dictionary<Enemy, List<FrozenStateMachine>> _frozenStateMachines =
+            new Dictionary<Enemy, List<FrozenStateMachine>>();
+
+        /// <summary>
+        /// Stops EVERY <c>Gameplay.GameControllers.Entities.StateMachine.StateMachine</c> in the
+        /// enemy's hierarchy, and remembers the enabled flag it had. Idempotent: called on every
+        /// receive for a puppet, the lookup is cached after the first call and only the
+        /// <c>enabled = false</c> write is repeated.
+        /// </summary>
+        private static void PauseStateMachines(Enemy enemy)
+        {
+            if (enemy == null || enemy.gameObject == null)
+                return;
+
+            List<FrozenStateMachine> machines;
+            if (!_frozenStateMachines.TryGetValue(enemy, out machines))
+            {
+                machines = new List<FrozenStateMachine>();
+
+                var found = enemy.GetComponentsInChildren<Gameplay.GameControllers.Entities.StateMachine.StateMachine>(true);
+                for (int i = 0; i < found.Length; i++)
+                {
+                    if (found[i] == null)
+                        continue;
+
+                    FrozenStateMachine frozen = new FrozenStateMachine();
+                    frozen.Machine = found[i];
+                    frozen.WasEnabled = found[i].enabled;
+                    machines.Add(frozen);
+                }
+
+                _frozenStateMachines[enemy] = machines;
+            }
+
+            for (int i = 0; i < machines.Count; i++)
+            {
+                if (machines[i].Machine != null)
+                    machines[i].Machine.enabled = false;
+            }
+        }
+
+        /// <summary>
+        /// Gives the state machines of an enemy back to the game, each to the enabled flag it had
+        /// when this machine paused it. An enemy that was never paused is not touched: the game
+        /// may legitimately keep a state machine disabled (dormant enemies), and resume must not
+        /// start an AI that was never running.
+        /// </summary>
+        private static void ResumeStateMachines(Enemy enemy)
+        {
+            if (enemy == null)
+                return;
+
+            List<FrozenStateMachine> machines;
+            if (!_frozenStateMachines.TryGetValue(enemy, out machines))
+                return;
+
+            for (int i = 0; i < machines.Count; i++)
+            {
+                if (machines[i].Machine != null)
+                    machines[i].Machine.enabled = machines[i].WasEnabled;
+            }
+
+            _frozenStateMachines.Remove(enemy);
         }
 
         /// <summary>
@@ -1721,6 +1813,7 @@ namespace Blasphemous.Multiplayer.Client
         {
             _puppetEnemies.Remove(enemy);
             ThawPhysics(enemy);
+            ResumeStateMachines(enemy);
 
             var behaviour = FindBehaviour(enemy);
             if (behaviour == null)
@@ -2025,6 +2118,7 @@ namespace Blasphemous.Multiplayer.Client
             _bossOwnLogged.Clear();
             _bossLifeZeroLogged.Clear();
             _frozenGravityScale.Clear();
+            _frozenStateMachines.Clear();
             _frozenCollision.Clear();
             _bossIds.Clear();
             _bossKillsApplied.Clear();
@@ -6131,6 +6225,31 @@ namespace Blasphemous.Multiplayer.Client
                 // clip keeps its phase. This is what the game does, and it is why the legs stop
                 // restarting.
                 animator.SetBool(WALK_PARAM, stateHash == ANIM_STATE_WALK);
+
+                // ③-bis — THE BOOL ONLY CHOOSES BETWEEN IDLE AND WALK; IT CANNOT LEAVE ANY OTHER
+                // STATE. Measured, G2 log 28/12, JarThrower sp|D02Z01S03|SPAWN|-347.00|96.00
+                // (puppet owned by Drago): after Play("botijera_jump_start") the controller's own
+                // graph moved the puppet into "botijera_jump_ascendingLoop" (631781215). The owner
+                // then returned to Walk and the wire asked 765711723 for 7 s; WALK was set true on
+                // every packet, the latch re-asserted every 0.5 s (16 lines `[Anim] riasserita:
+                // stato=765711723 ... animatore=631781215` from t=187.7 to 194.0) and the puppet
+                // stayed in the loop. That state's exit is the game's REACH_MAX_HEIGHT, which
+                // JarThrowerAnimator.OnUpdate writes only when IsAttacking && VSpeed < -0.1 &&
+                // !IsGrounded: here the behaviour tree is paused (IsAttacking false) and
+                // FreezePhysics holds VSpeed and GravityScale at zero, so the exit never comes and
+                // the requested Idle/Walk is never reached.
+                //
+                // So when the Animator is NOT already in one of the two locomotion states the bool
+                // has nothing to choose between: enter the requested state (the same Play the
+                // one-shot branch uses, with the wire's phase). When it IS in Idle or Walk, nothing
+                // changes here and the phase is still preserved - that is the case for which the
+                // SetBool was introduced.
+                int nowState = animator.GetCurrentAnimatorStateInfo(0).shortNameHash;
+                if (nowState != ANIM_STATE_IDLE && nowState != ANIM_STATE_WALK)
+                {
+                    float phase = normalizedTime - Mathf.Floor(normalizedTime);
+                    animator.Play(stateHash, 0, phase);
+                }
                 return;
             }
 
