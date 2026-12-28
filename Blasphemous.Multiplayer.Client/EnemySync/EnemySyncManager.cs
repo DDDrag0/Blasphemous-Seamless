@@ -1996,9 +1996,21 @@ namespace Blasphemous.Multiplayer.Client
             // The instances of the scene being unloaded. Their ids must not be reused by the next
             // scene's enemies; Unity compares destroyed objects as null so stale keys cannot match.
             _enemyIds.Clear();
-            // _remoteTargets is deliberately NOT cleared: ids are qualified by SCENE, so entries from
-            // another room cannot collide, and keeping them makes a RE-ENTRY safe. Stale ids resolve
-            // to null and are skipped.
+            // NU9 — _remoteTargets IS cleared on every level load. The old comment said ids are
+            // qualified by SCENE so keeping them makes a RE-ENTRY safe; measured, a re-entry
+            // re-creates the room's enemies at the scene's own positions and the kept entry is the
+            // simulation of the PREVIOUS visit, not a live one. It made InterpolateRemoteEnemies
+            // follow it and AdoptLastKnownPosition re-anchor an enemy to it on the first ownership
+            // handover: the JarThrower at (-362.9, 94.1) on three re-entries instead of the entry
+            // position (-347.8, 92.1), 15.2 u away. `_remoteTargets` is also the evidence
+            // ShouldWaitForPosition uses for "the remote position has arrived": a stale key
+            // suppressed that wait. A room loaded now has no remote position of now; the owner
+            // that is still in the room sends its CURRENT position (20 Hz when it changes, a full
+            // resend every 1 s) and repopulates the table. An enemy legitimately alive in ANOTHER
+            // room is unaffected: packets and ownership tokens are scene-filtered, its id is
+            // scene-qualified, and its entry could never match an enemy of this scene.
+            _remoteTargets.Clear();
+            _remoteTargetsVisit.Clear();
             _lastAnim.Clear();
             _appliedAnim.Clear();
             _appliedAnimPrev.Clear();
@@ -2017,9 +2029,9 @@ namespace Blasphemous.Multiplayer.Client
             _bossIds.Clear();
             _bossKillsApplied.Clear();
             _bossDeathsApplied.Clear();
-            // PUNTO 0: a NEW VISIT. _remoteTargets is not cleared, but its entries age:
-            // _remoteTargetsVisit says which ones were refreshed in THIS visit, and a stale one is
-            // not applied to a boss (see SkipBossFollow). A new visit must also re-speak: the
+            // PUNTO 0: a NEW VISIT. _remoteTargets is emptied above, so no entry of a previous visit
+            // is left to apply; the visit stamp stays as the boss guard's belt (SkipBossFollow still
+            // refuses anything not refreshed in THIS visit). A new visit must also re-speak: the
             // [Insegue] marker is deduplicated per id.
             _sceneVisit++;
             _bossFollowSkipLogged.Clear();
