@@ -416,16 +416,18 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
-        /// The enemy, as the other lines of this mod name it. Read lazily, only when a line is written
-        /// (once every two seconds per enemy): resolving the id costs a lookup per registered enemy and
-        /// has no business running twenty times a second.
+        /// The enemy by its FULL id (NU note: ShortId collapsed all 31 [Anim] filo lines onto
+        /// "nemico=D02Z01S03@SPAWN"). This line carries no position, so a unique label is the only
+        /// way to read it per enemy; FullId is the same key [EnemyTree]/[EnemyTick] use. Read lazily,
+        /// only when a line is written (once every two seconds per enemy): resolving the id costs a
+        /// lookup per registered enemy and has no business running twenty times a second.
         /// </summary>
         private static string Label(Record record)
         {
             try
             {
                 if (!string.IsNullOrEmpty(record.Id))
-                    return EnemySyncManager.ShortIdOf(record.Id);
+                    return EnemySyncManager.FullIdOf(record.Id);
 
                 return record.Enemy != null ? record.Enemy.GetType().Name : "?";
             }

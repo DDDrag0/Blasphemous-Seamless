@@ -4384,6 +4384,19 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
+        /// Read-only accessor for the [Anim] filo marker (③-bis): the FULL id, so a line that
+        /// carries no position can still name one enemy. ShortId collapses every "*.|SPAWN|x|y" of
+        /// the room onto "scene@SPAWN" (measured: all 31 [Anim] filo lines of the session read
+        /// nemico=D02Z01S03@SPAWN); the per-enemy value had to be recovered by correlation with
+        /// [EnemyAnim]. ShortId itself is unchanged: the other lines keep the format they were
+        /// compared against.
+        /// </summary>
+        internal static string FullIdOf(string id)
+        {
+            return string.IsNullOrEmpty(id) ? "?" : FullId(id);
+        }
+
+        /// <summary>
         /// The id in full. ShortId collapses every enemy in a room to "scene@name"; the position is
         /// what makes each unique. <c>ShortId</c> is not changed because nine existing lines use it
         /// and are compared against sessions that were logged with it.
