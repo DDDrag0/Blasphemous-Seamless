@@ -83,6 +83,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // hit, at the instant the hit is applied. No patch, no behaviour.
         EnemyDamageSpriteMarker.Arm();
 
+        // T12: the probe's exceptions= counts every unhandled exception the engine reports, not only
+        // the ones the enemy send loop caught. No patch: a subscription to Application.logMessageReceived.
+        PerformanceProbe.Arm();
+
         // Steam lobby: reads the command line and registers lobby callbacks; retried from Tick if Steam
         // is not ready yet.
         SteamLobby.Arm();
@@ -112,6 +116,7 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
 
         PenitentLifeMarker.Disarm();
         EnemyDamageSpriteMarker.Disarm();
+        PerformanceProbe.Disarm();
 
         // The [ProxyGuard] total of the session goes in the tail of the log: the entries the new
         // rate limit did NOT write are still counted, so a shorter log is not a lost measurement.

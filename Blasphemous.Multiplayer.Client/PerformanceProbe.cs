@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 using UnityEngine;
 using Blasphemous.ModdingAPI;
 using Framework.Managers;
@@ -37,6 +38,11 @@ namespace Blasphemous.Multiplayer.Client
 
         private static int _animatorMissing;
 
+        // T12 — unhandled exceptions counted by the ENGINE (LogType.Exception), not just those caught
+        // by the enemy send loop. Read and written across threads with Interlocked.
+        private static int _unhandledExceptions;
+        private static bool _logHookArmed;
+
         // Stall and animation-restart counters. A cut animation that never lands in a >100ms frame
         // exonerates the stall and points at the replay mechanism; repeats are the signature of a
         // forced replay, since a legitimate transition happens once.
@@ -70,6 +76,57 @@ namespace Blasphemous.Multiplayer.Client
         private static int _gameOrientWrites;
         private static int _gameOrientWindowWrites;
         private static int _gameOrientBurst;
+
+        /// <summary>
+        /// T12 — subscribes to the engine log so <c>exceptions=</c> counts EVERY unhandled exception
+        /// the process reports, not only the ones the enemy send loop caught and skipped.
+        /// <c>LogType.Exception</c> is exactly the signal the game's own ExceptionHandler turns into
+        /// "Ups! There was an unhandled exception: ...": one event per exception, so the count can be
+        /// cross-checked against those lines in the file. ModLog.Error lines (LogType.Error) are NOT
+        /// exceptions and are not counted. Called from Multiplayer.OnInitialize; never throws.
+        /// </summary>
+        internal static void Arm()
+        {
+            if (_logHookArmed)
+                return;
+
+            try
+            {
+                Application.logMessageReceived += OnLogMessage;
+                _logHookArmed = true;
+            }
+            catch (System.Exception e)
+            {
+                _logHookArmed = false;
+                ModLog.Error("[Probe] aggancio a Application.logMessageReceived fallito: " +
+                             e.GetType().Name + " - " + e.Message);
+            }
+        }
+
+        /// <summary>T12 — unsubscribes. Called from Multiplayer.OnDispose.</summary>
+        internal static void Disarm()
+        {
+            if (!_logHookArmed)
+                return;
+
+            try
+            {
+                Application.logMessageReceived -= OnLogMessage;
+            }
+            catch
+            {
+                // A probe that throws while leaving must not break the shutdown.
+            }
+
+            _logHookArmed = false;
+        }
+
+        /// <summary>Counts one unhandled exception delivered by the engine (any thread).</summary>
+        private static void OnLogMessage(string condition, string stackTrace, LogType type)
+        {
+            if (type == LogType.Exception)
+                Interlocked.Increment(ref _unhandledExceptions);
+        }
 
         /// <summary>
         /// Names an animation state hash the first time it is seen by asking the Animator for the
@@ -221,6 +278,7 @@ namespace Blasphemous.Multiplayer.Client
             _lastCollectionCount = collections;
 
             long managedBytes = System.GC.GetTotalMemory(false);
+            int unhandled = Interlocked.CompareExchange(ref _unhandledExceptions, 0, 0);
 
             ModLog.Info(
                 $"[Probe] fps={fps:F1} frameMs_max={_worstFrameMs:F1} stalls100={_stalls} " +
@@ -229,7 +287,7 @@ namespace Blasphemous.Multiplayer.Client
                 $"animRestart={_restarts} animRepeat={_repeats} orientFlip={_orientFlips} " +
                 $"orientSkip={_orientFlipsSkipped} gameOrient={_gameOrientWrites} " +
                 $"gameOrientBurst={_gameOrientBurst} " +
-                $"exceptions={EnemySyncManager.SyncLoopExceptions} " +
+                $"exceptions={unhandled} loopExceptions={EnemySyncManager.SyncLoopExceptions} " +
                 $"connected={Main.Multiplayer.NetworkManager.IsConnected}");
 
             ReportOrientationByEnemy();
