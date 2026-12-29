@@ -10,6 +10,7 @@ using Gameplay.GameControllers.Enemies.WaxCrawler;
 using Gameplay.GameControllers.Enemies.WallEnemy;
 using Gameplay.GameControllers.Enemies.Swimmer;
 using Gameplay.GameControllers.Enemies.Swimmer.AI;
+using Gameplay.GameControllers.Enemies.BellGhost;
 using Gameplay.GameControllers.Bosses.BossFight;
 using Tools.Level.Layout;
 using Framework.Managers;
@@ -778,6 +779,15 @@ namespace Blasphemous.Multiplayer.Client
         /// Applied at registration time instead, when the death has to be enforced.
         /// </summary>
         private static readonly HashSet<string> _pendingDeaths = new HashSet<string>();
+
+        /// <summary>
+        /// T13 — births announced by a peer before this machine had the enemy registered. The
+        /// joiner's id table is built after the load, while the announcement can already be in the
+        /// queue (the same window that produces "IMPRONTA DIVERSA ... locale=0"). They are applied
+        /// when <c>RegisterEnemy</c> adds the id, exactly as <c>_pendingDeaths</c> does for deaths;
+        /// this also lets a birth announced for another room be applied when that room is loaded.
+        /// </summary>
+        private static readonly HashSet<string> _pendingBirths = new HashSet<string>();
 
         /// <summary>
         /// True while this machine is replicating a bonfire announced by someone else. Prevents the
@@ -2762,6 +2772,7 @@ namespace Blasphemous.Multiplayer.Client
             int announced = _announcedDeaths.Count;
 
             _pendingDeaths.Clear();
+            _pendingBirths.Clear();
             _killLogged.Clear();
             _announcedDeaths.Clear();
             _announcedBirths.Clear();
@@ -2811,6 +2822,7 @@ namespace Blasphemous.Multiplayer.Client
             _announcedDeaths.Clear();
             _announcedBirths.Clear();
             _pendingDeaths.Clear();
+            _pendingBirths.Clear();
             _bossKillsApplied.Clear();
             _bossDeathsApplied.Clear();
             _hiddenBossCorpses.Clear();
@@ -3274,6 +3286,13 @@ namespace Blasphemous.Multiplayer.Client
                     DestroyDeadEnemy(enemy);
                 }
             }
+
+            // T13 — THE BIRTH ANNOUNCEMENT THAT ARRIVED BEFORE THE ENEMY. Remembered by
+            // ReceiveBirth when ResolveEnemyById found nothing, applied here once the enemy is
+            // registered. A pending death wins: a body the game already agreed is dead must not be
+            // put back in play by a birth announcement that outraced it.
+            if (!_pendingDeaths.Contains(id) && _pendingBirths.Remove(id))
+                RevealBornEnemy(id, enemy);
         }
 
         /// <summary>Id of a tracked enemy, or empty when it is not tracked.</summary>
@@ -3733,6 +3752,12 @@ namespace Blasphemous.Multiplayer.Client
         private const string BirthPrefix = "nato|";
 
         /// <summary>
+        /// T13 — fade duration of a BellGhost's reveal, the same one the game's own Chase() uses
+        /// when it calls AnimatorInyector.Fade(1f, 0.3f).
+        /// </summary>
+        private const float BELL_GHOST_APPEAR_TIME = 0.3f;
+
+        /// <summary>
         /// Announces the instant an enemy becomes TRULY IN PLAY, so the other machine can reveal its
         /// own copy.
         ///
@@ -3824,6 +3849,11 @@ namespace Blasphemous.Multiplayer.Client
         /// A family that is NEITHER (the Swimmer / Dirt Diver: never a WaxCrawler, always active) ends
         /// in the third branch, where nothing is revealed - which is why the outcome is passed to
         /// <c>LogBirthReveal</c> instead of staying invisible in the log.
+        ///
+        /// T13 — BellGhost is no longer in that third branch: it is always active too, but its reveal
+        /// is the game's own fade, <c>BellGhostBehaviour.Appear(float)</c>, and the announcement now
+        /// applies it. If the announcement arrives before the enemy is registered (the joiner's table
+        /// is built after the load) the id is remembered and applied by <c>RegisterEnemy</c>.
         /// </summary>
         private static void ReceiveBirth(string id)
         {
@@ -3834,6 +3864,40 @@ namespace Blasphemous.Multiplayer.Client
 
             Enemy enemy = ResolveEnemyById(id);
             if (enemy == null || enemy.gameObject == null)
+            {
+                // T13 — THE ANNOUNCEMENT CAN ARRIVE BEFORE THE ENEMY. A joiner's id table is built
+                // after the load (Post-spawn), while the state snapshot the other machine sends on
+                // the join can already be in the packet queue: the same window that produces
+                // "IMPRONTA DIVERSA ... locale=0". Dropping the announcement there was the last
+                // reason a late joiner did not learn about a revealed/respawned enemy: remember
+                // the id and apply it when RegisterEnemy adds the enemy to the table.
+                if (_pendingBirths.Add(id))
+                {
+                    ModLog.Info($"[Nascita] {FullId(id)} in attesa: nemico non ancora registrato " +
+                                $"(pending={_pendingBirths.Count})");
+                }
+                return;
+            }
+
+            RevealBornEnemy(id, enemy);
+        }
+
+        /// <summary>
+        /// Applies a birth announcement to the local copy of an enemy: makes it truly in play,
+        /// using the game's OWN reveal entry point for each family.
+        ///
+        /// T13 — THE BELLGHOST BRANCH. The family was "neither": not a WaxCrawler (so no Rise())
+        /// and always active (so the SetActive fallback is a no-op), which left it in the
+        /// "nessuna strada" branch. Its reveal is a fade: the game's own entry point is
+        /// BellGhostBehaviour.Appear(float), which turns the sprite on (DOFade to alpha 1) and
+        /// sets IsAppear/IsAwake. The damage collider follows the alpha by itself in
+        /// BellGhost.OnUpdate. Called on the copy that did not run the reveal locally - the
+        /// puppet, whose behaviour tree is paused by PauseEnemy - so an announcement from the
+        /// owner (or from the join snapshot) is now enough to see a revealed or respawned ghost.
+        /// </summary>
+        private static void RevealBornEnemy(string id, Enemy enemy)
+        {
+            if (string.IsNullOrEmpty(id) || enemy == null || enemy.gameObject == null)
                 return;
 
             // What the receive path managed to do here: the [Sprite] marker reports it, so the next
@@ -3843,6 +3907,16 @@ namespace Blasphemous.Multiplayer.Client
             if (enemy is WaxCrawler crawler && crawler.Behaviour != null)
             {
                 crawler.Behaviour.Rise();
+                revealed = true;
+            }
+            else if (enemy is BellGhost ghost && ghost.Behaviour != null &&
+                     ghost.Behaviour.AnimatorInyector != null)
+            {
+                // Same duration as Chase() uses for its own fade-in: the owner that revealed this
+                // ghost ran the game's Appear path, and the puppet copies exactly that transition.
+                // Appear is idempotent: if the local copy already appeared (IsAppear) it does
+                // nothing, so a repeated announcement cannot replay the fade.
+                ghost.Behaviour.Appear(BELL_GHOST_APPEAR_TIME);
                 revealed = true;
             }
             else if (!enemy.gameObject.activeSelf)
@@ -3861,9 +3935,9 @@ namespace Blasphemous.Multiplayer.Client
                 revealed = false;
             }
 
-            EnemyState state;
-            if (_lastSent.TryGetValue(id, out state))
-                state.WasReal = true;
+            // Recorded even when the enemy has just been registered (the pending-birth path), so
+            // DetectReveals does not announce the same reveal back to the peer.
+            GetOrCreateState(id).WasReal = true;
 
             ModLog.Info($"[Nascita] {FullId(id)} rivelato dal peer");
 
@@ -5501,6 +5575,9 @@ namespace Blasphemous.Multiplayer.Client
 
             _enemies.Remove(id);
             _ids.Remove(id);
+            // A body that died is not waiting to be revealed anymore: the birth announcement was
+            // for the previous life.
+            _pendingBirths.Remove(id);
             _lastSent.Remove(id);
             _remoteTargets.Remove(id);
 
@@ -6922,6 +6999,9 @@ namespace Blasphemous.Multiplayer.Client
             }
 
             _pendingDeaths.Add(enemyId);
+            // T13 — a death cancels a birth announcement still waiting for its enemy: the body that
+            // is alive later is not the body that was announced as revealed.
+            _pendingBirths.Remove(enemyId);
             MarkSpawnPointConsumed(enemyId);
 
             // T2-client - THE REPAIR DOES NOT DEPEND ON THIS MACHINE TRACKING THE ID.
