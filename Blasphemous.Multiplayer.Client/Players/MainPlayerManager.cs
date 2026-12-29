@@ -184,8 +184,21 @@ namespace Blasphemous.Multiplayer.Client.Players
         // Sends the current position/animation/direction when first entering a scene or joining server
         public void SendAllLocationData()
         {
+            // At respawn the Penitent is rebuilt: one of these references can still be null when
+            // DeathCorpseFollow.Close asks for the resync, and the NRE was caught and logged as
+            // [CorpseFollow ERR] in TryRealignNetwork (4 per side, no effect on the game). Send what
+            // exists instead of throwing: the next heartbeat covers the direction.
+            if (Main.Multiplayer == null || Main.Multiplayer.NetworkManager == null)
+                return;
+            if (Core.Logic == null || Core.Logic.Penitent == null || Core.Logic.Penitent.transform == null)
+                return;
+
             Main.Multiplayer.NetworkManager.SendPosition(lastPosition = CurrentPosition);
             Main.Multiplayer.NetworkManager.SendAnimation(lastAnimation = 0);
+
+            if (Core.Logic.Penitent.SpriteRenderer == null)
+                return;
+
             Main.Multiplayer.NetworkManager.SendDirection(lastDirection = CurrentDirection);
         }
 

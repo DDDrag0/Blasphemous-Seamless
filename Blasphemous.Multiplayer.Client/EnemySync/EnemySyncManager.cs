@@ -185,6 +185,32 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
+        /// True when this body is dead in any of the game's three senses: health gone
+        /// (<c>Entity.Dead</c> is derived from life), life reads zero, or the death sequence has
+        /// STARTED (<c>EntityStatus.Dead</c>, set by <c>Damage</c>/<c>KillInstanteneously</c>).
+        ///
+        /// T8 — the third half was missing from the send loop and from the "is it still dead?"
+        /// checks: an enemy whose death sequence had started while its life stayed above zero (a
+        /// hit refused by the game's own guard on a paused puppet, or a death applied while the
+        /// local player was down) read as ALIVE. The loop therefore never announced it (no
+        /// EnemyKill, so the other machine never learned of the death), the host's arbiter kept it
+        /// as a handover candidate, and at the first handover it was adopted and ResumeEnemy'd:
+        /// WalkingTomb_King sp|D02Z02S01|SPAWN|-386.00|115.00, Status.Dead=True, life=6, anim=0
+        /// from t=486.9; adopted and resumed at t=505.0 and ticked owner=io until t≈554, respawned
+        /// only at t=4150. A dead body is never a handover candidate and never goes back to the AI.
+        /// </summary>
+        private static bool IsDeadEnemy(Enemy enemy)
+        {
+            if (enemy == null)
+                return true;
+
+            if (enemy.Dead || enemy.CurrentLife <= 0f)
+                return true;
+
+            return enemy.Status != null && enemy.Status.Dead;
+        }
+
+        /// <summary>
         /// A short label naming an enemy by POSITION, for the orientation probe. SPAWN(NN) labels
         /// permute between runs; position is the only stable handle. Cached per instance because the
         /// probe calls this on every orientation write.
@@ -1813,6 +1839,13 @@ namespace Blasphemous.Multiplayer.Client
         /// </summary>
         private static void ResumeEnemy(Enemy enemy, string reason = null)
         {
+            // T8: a dead body never goes back to the AI, whatever the handover says. Resuming a
+            // corpse is how "the death the game started" turned into "a body with the AI restarted
+            // on a dead enemy" (WalkingTomb_King, t=505). A real respawn is a fresh enemy with
+            // Status.Dead=false, so it is not blocked here.
+            if (IsDeadEnemy(enemy))
+                return;
+
             _puppetEnemies.Remove(enemy);
             // T3: the wire stops driving visibility the moment this machine owns the enemy again;
             // the game's own SwimmerBehaviour takes over, so the latch must be re-asserted from
@@ -4022,7 +4055,7 @@ namespace Blasphemous.Multiplayer.Client
                 // merely deactivated. Lives here rather than in the send loop because that loop
                 // returns early when there is no connection, so a single-player test produced no
                 // death records at all.
-                if (enemy.Dead || enemy.CurrentLife <= 0f)
+                if (IsDeadEnemy(enemy))
                 {
                     if (_killLogged.Add(id))
                     {
@@ -5055,6 +5088,10 @@ namespace Blasphemous.Multiplayer.Client
             // lost ownership must stop being simulated now.
             if (ownedByMe)
             {
+                // T8: no handover to a dead body (see IsDeadEnemy).
+                if (IsDeadEnemy(enemy))
+                    return;
+
                 AdoptLastKnownPosition(enemy, id);
                 ResumeEnemy(enemy);
             }
@@ -5204,7 +5241,7 @@ namespace Blasphemous.Multiplayer.Client
                     // With the activity check first, the loop skipped it and the death was never
                     // announced: the other player kept a live "ghost". A dead enemy is dead
                     // regardless of whether it is currently being drawn.
-                    if (enemy.Dead || enemy.CurrentLife <= 0f)
+                    if (IsDeadEnemy(enemy))
                     {
                         (dead ??= new List<string>()).Add(id);
 
@@ -5273,6 +5310,18 @@ namespace Blasphemous.Multiplayer.Client
                                                     "PUPPET: il ramo della vita non lo tocca perche' non " +
                                                     "e' suo, e il Destroy che ripara la parete puo' non " +
                                                     "arrivare mai");
+
+                        // T8 — THE CORPSE THE GAME STARTED BUT NEVER FINISHED. When the death
+                        // sequence has started while the life is still above zero (Status.Dead
+                        // alone: the hit was refused, the death animation never took), this machine
+                        // is not the owner and its tree is paused, so nothing here will ever close
+                        // the body. It was then left standing AND tracked: at t=505 the host took it
+                        // back and resumed it (WalkingTomb_King, life=6, anim=0). Take the body down
+                        // with the same SetActive(false) the peer death paths use (never Destroy).
+                        // Not for a body whose life reached zero: there the local game's death
+                        // animation is running and the owner's announcement will close it.
+                        if (IsPuppet(enemy) && !IsBoss(enemy, id) && !enemy.Dead && enemy.CurrentLife > 0f)
+                            DeactivateDeadEnemy(enemy);
 
                         continue;
                     }
@@ -5906,7 +5955,7 @@ namespace Blasphemous.Multiplayer.Client
                             (byte)DamageArea.DamageElement.Normal, 0);
             }
 
-            if (enemy.Dead || enemy.CurrentLife <= 0f)
+            if (IsDeadEnemy(enemy))
             {
                 for (int i = 0; i < _ids.Count; i++)
                 {
@@ -6860,9 +6909,23 @@ namespace Blasphemous.Multiplayer.Client
             // cheap, idempotent, and it cannot depend on bookkeeping that is known to diverge.
             Enemy announcedUntracked = ResolveEnemy(enemyId);
             if (announcedUntracked != null)
-                RestoreClimbableWall(announcedUntracked, "annuncio di morte con id NON tracciato qui " +
-                                                         "(liste divergenti): la riparazione non puo' " +
-                                                         "dipendere dal libro mastro");
+            {
+                if (!IsBoss(announcedUntracked, enemyId))
+                {
+                    // T8 — the same correction as in ReceiveEnemyKill, from the other side: an
+                    // announced death must take the body down (SetActive(false), never Destroy)
+                    // ALSO when this machine no longer has the id in _ids. The old code only
+                    // repaired the wall here, so a corpse whose id had already been forgotten
+                    // stayed upright for the whole visit.
+                    DestroyDeadEnemy(announcedUntracked);
+                }
+                else
+                {
+                    RestoreClimbableWall(announcedUntracked, "annuncio di morte con id NON tracciato qui " +
+                                                             "(liste divergenti): la riparazione non puo' " +
+                                                             "dipendere dal libro mastro");
+                }
+            }
 
             // Already tracked here: the enemy exists (or is being created) in this scene, so it has
             // to be taken down as well. Marking the spawn point only prevents FUTURE creations.
@@ -7079,6 +7142,15 @@ namespace Blasphemous.Multiplayer.Client
             // WallEnemy's climbable wall is the case that was measured; DeactivateDeadEnemy runs that
             // repair before switching the object off.
             DeactivateDeadEnemy(enemy);
+
+            // T8 — THE DEATH IS CONCLUDED, SO THE ID MUST LEAVE THE TRACKING LIST TOO. If it stays
+            // in _ids (it did whenever KillEnemyLocally could not settle the body: Status.Dead true
+            // with life still above zero), the host's arbiter keeps treating the corpse as a live
+            // handover candidate and may adopt/resume it (WalkingTomb_King at t=505). The id was
+            // only dropped when life reached zero; a concluded death must drop it in every case.
+            // Bosses keep their own path (flags and cutscene).
+            if (!string.IsNullOrEmpty(id) && !IsBoss(enemy, id))
+                ForgetEnemy(id);
         }
 
         /// <summary>
@@ -7174,6 +7246,8 @@ namespace Blasphemous.Multiplayer.Client
                 return;
             }
 
+            string enemyId = IdOf(enemy);
+
             // Drop the id so the dead enemy stops being broadcast, then run the native death sequence
             // if it has not already died locally.
             for (int i = 0; i < _ids.Count; i++)
@@ -7187,12 +7261,12 @@ namespace Blasphemous.Multiplayer.Client
 
             // Status.Dead, not Entity.Dead: an enemy at zero health whose death has not yet started
             // must still receive this, because this is the only thing that will start it.
-            if (enemy.Status.Dead)
-                return;
-
-            // Neutral damage: this is the mod settling an agreed death, not a blow somebody struck.
-            ApplyDamage(enemy, enemy.CurrentLife + 1f, (byte)DamageArea.DamageType.Normal,
-                        (byte)DamageArea.DamageElement.Normal, 0);
+            if (!enemy.Status.Dead)
+            {
+                // Neutral damage: this is the mod settling an agreed death, not a blow somebody struck.
+                ApplyDamage(enemy, enemy.CurrentLife + 1f, (byte)DamageArea.DamageType.Normal,
+                            (byte)DamageArea.DamageElement.Normal, 0);
+            }
 
             // T2-client - a fourth conclusion of death, and the one with the least hope of being
             // followed by anything else: this method only APPLIES the damage, it never takes the
@@ -7205,6 +7279,18 @@ namespace Blasphemous.Multiplayer.Client
                 RestoreClimbableWall(enemy, "morte applicata dall'annuncio di kill (EnemyKill): " +
                                             "questo canale non toglie di scena nessun corpo, quindi " +
                                             "la parete non puo' aspettare un Destroy che non arriva");
+
+            // T8 — THE KILL MUST ALSO TAKE THE BODY DOWN, not only apply damage. On this machine
+            // (the receiver of the kill: the old owner after a handover, or the observer) the
+            // tree can be paused, so the game's death sequence has nothing left to close it; and
+            // when the local copy was ALREADY Status.Dead the old early return left the corpse
+            // standing and tracked. SetActive(false), never Destroy; bosses keep their own path.
+            if (IsDeadEnemy(enemy) && (string.IsNullOrEmpty(enemyId) || !IsBoss(enemy, enemyId)))
+            {
+                DeactivateDeadEnemy(enemy);
+                if (!string.IsNullOrEmpty(enemyId))
+                    ForgetEnemy(enemyId);
+            }
         }
 
         private static Enemy ResolveEnemy(string id)
