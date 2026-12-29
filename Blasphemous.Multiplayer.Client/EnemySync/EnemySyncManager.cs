@@ -814,6 +814,44 @@ namespace Blasphemous.Multiplayer.Client
         /// </summary>
         private static readonly HashSet<string> _announcedBirths = new HashSet<string>();
 
+        // ============================================================================================
+        // T17 — THE DEATHS ARE RECONCILED AT JOIN
+        // ============================================================================================
+        //
+        // On join each machine already announces its OWN snapshot: the current-scene consumed spawn
+        // points plus _announcedDeaths (AnnounceDeathStateToPeers). What was missing is the other
+        // half. A death RECEIVED from the peer (_pendingDeaths) that neither snapshot claims anymore
+        // was forgotten by the peer — a bonfire/reset it did while this machine was offline wiped
+        // its _announcedDeaths and its consumed list — and must be given back here, or the two
+        // worlds stay apart: the machine that reset sees the enemy alive, this one keeps it dead.
+        // A death this machine killed itself is in its own snapshot by construction (_announcedDeaths
+        // while connected; current-scene consumed otherwise), so only received deaths can be stale.
+        // Measured T17: G2 reset at the Prie-Dieu while Drago was offline and forgot WallEnemy's
+        // death; on rejoin Drago re-announced WTK's death (Drago's own kill) but not WallEnemy's
+        // (only received), and kept WallEnemy consumed -> 1 enemy alive on G2, 0 on Drago.
+        //
+        // Two frames on the existing EnemyDeathGlobal string channel: no TCP, no message framing
+        // and no PROTOCOL_VERSION change. Sent only in a two-player session (the mode this mod
+        // targets): the channel does not say WHO sent a string, so with more peers "the peer's
+        // snapshot" would not be a well-defined set.
+        private const string JoinSnapshotBegin = "jsnap|begin";
+        private const string JoinSnapshotEnd = "jsnap|end";
+
+        /// <summary>The death ids THIS machine sent in its latest join snapshot.</summary>
+        private static readonly HashSet<string> _joinSnapshotMyDeaths = new HashSet<string>();
+
+        /// <summary>Death ids received between the peer's begin and end frames.</summary>
+        private static readonly HashSet<string> _joinSnapshotPeerDeaths = new HashSet<string>();
+
+        /// <summary>The peer's begin arrived and its end has not: its deaths are being collected.</summary>
+        private static bool _joinSnapshotOpen;
+
+        /// <summary>This machine sent its join snapshot and the union has not been reconciled yet.</summary>
+        private static bool _joinSnapshotMineSent;
+
+        /// <summary>The peer's snapshot is complete; waiting only for this machine's own snapshot.</summary>
+        private static bool _joinSnapshotPeerComplete;
+
         /// <summary>Enemies already reported as dead by the diagnostic snapshot, so each death is logged once.</summary>
         private static readonly HashSet<string> _killLogged = new HashSet<string>();
 
@@ -4494,10 +4532,22 @@ namespace Blasphemous.Multiplayer.Client
                     ids.Add(remembered);
             }
 
+            // T17 — the frames are sent even when there is no death at all: the peer must be able
+            // to tell "my snapshot is empty" (the machine that reset and forgot its kills) from
+            // "the snapshot has not arrived". Both frames ride the same reliable channel, in the
+            // same order as the ids and the births between them.
+            bool reconcile = IsTwoPlayerSession();
+            if (reconcile)
+            {
+                _joinSnapshotMyDeaths.Clear();
+                for (int i = 0; i < ids.Count; i++)
+                    _joinSnapshotMyDeaths.Add(ids[i]);
+                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotBegin);
+            }
+
             if (ids.Count == 0)
             {
                 ModLog.Info("[EnemyJoin] no death to announce (empty memory, scene with no consumed spawns)");
-                return;
             }
 
             for (int i = 0; i < ids.Count; i++)
@@ -4509,9 +4559,251 @@ namespace Blasphemous.Multiplayer.Client
             foreach (string born in _announcedBirths)
                 Main.Multiplayer.SendEnemyDeathGlobal(BirthPrefix + born);
 
+            if (reconcile)
+            {
+                _joinSnapshotMineSent = true;
+                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotEnd);
+                TryReconcileJoinSnapshot();
+            }
+
             ModLog.Info($"[EnemyJoin] annunciate {ids.Count} morti e {_announcedBirths.Count} nascite " +
                         $"previous to the new player " +
                         $"({sceneIds.Count} dalla scena, {ids.Count - sceneIds.Count} dalla memoria)");
+        }
+
+        /// <summary>
+        /// True when exactly one other player is connected: the two-player session this mod syncs
+        /// for, and the only shape in which "the peer's join snapshot" is a well-defined set (the
+        /// death channel carries no sender).
+        /// </summary>
+        private static bool IsTwoPlayerSession()
+        {
+            try
+            {
+                OtherPlayerManager others = Main.Multiplayer.OtherPlayerManager;
+                return others != null && others.AllConnectedPlayers != null &&
+                       others.AllConnectedPlayers.Count == 1;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// T17 — THE UNION OF THE TWO SNAPSHOTS. Runs once this machine has sent its own snapshot
+        /// and the peer's end frame has arrived (whichever is last triggers it).
+        ///
+        /// The authoritative deaths are the union of what the two machines announced. A death in
+        /// this machine's <c>_pendingDeaths</c> that is in NEITHER list was RECEIVED from the peer
+        /// and then forgotten there (its reset while this machine was offline): it is dropped from
+        /// the memory, its spawn position is freed in the GAME's own consumed list, and the body is
+        /// brought back in the live scene. A death of this machine's own is in its own snapshot by
+        /// construction, so it is never in the stale set. No Unity Destroy anywhere.
+        /// </summary>
+        private static void TryReconcileJoinSnapshot()
+        {
+            if (!_joinSnapshotPeerComplete || !_joinSnapshotMineSent)
+                return;
+
+            _joinSnapshotPeerComplete = false;
+            _joinSnapshotMineSent = false;
+
+            HashSet<string> authoritative = new HashSet<string>(_joinSnapshotMyDeaths);
+            authoritative.UnionWith(_joinSnapshotPeerDeaths);
+
+            int mine = _joinSnapshotMyDeaths.Count;
+            int peer = _joinSnapshotPeerDeaths.Count;
+            int pendingBefore = _pendingDeaths.Count;
+
+            List<string> stale = null;
+            foreach (string id in _pendingDeaths)
+            {
+                if (!authoritative.Contains(id))
+                    (stale ?? (stale = new List<string>())).Add(id);
+            }
+
+            if (stale == null)
+            {
+                ModLog.Info($"[EnemyJoin] riconciliazione al join: nessuna morte ricevuta da scartare " +
+                            $"(mie={mine} · peer={peer} · in attesa={pendingBefore})");
+                return;
+            }
+
+            // What may keep a POSITION consumed: only the spawn-point ids of the union. The game's
+            // consumed list stores positions, not ids (see ConsumedSpawnPositions), so the position
+            // is the key both for protecting a death and for freeing one.
+            List<Vector3> keep = new List<Vector3>();
+            foreach (string id in authoritative)
+            {
+                Vector3 p;
+                if (id.StartsWith("sp|", StringComparison.Ordinal) && TryParseSpawnPointPosition(id, out p))
+                    keep.Add(p);
+            }
+
+            for (int i = 0; i < stale.Count; i++)
+                _pendingDeaths.Remove(stale[i]);
+
+            List<Vector3> freed = new List<Vector3>();
+            EnemySpawner spawner = Core.Logic != null ? Core.Logic.EnemySpawner : null;
+            if (spawner != null)
+            {
+                try
+                {
+                    FieldInfo field = typeof(EnemySpawner).GetField("consumedSpawns",
+                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    List<Vector3> consumed = field == null ? null : field.GetValue(spawner) as List<Vector3>;
+                    if (consumed != null)
+                    {
+                        for (int s = 0; s < stale.Count; s++)
+                        {
+                            Vector3 p;
+                            if (!stale[s].StartsWith("sp|", StringComparison.Ordinal) ||
+                                !TryParseSpawnPointPosition(stale[s], out p))
+                                continue;
+                            if (ContainsNear(keep, p, SPAWN_SPOT_EPSILON))
+                                continue;
+
+                            for (int c = consumed.Count - 1; c >= 0; c--)
+                            {
+                                if (!SameSpot(consumed[c], p))
+                                    continue;
+                                if (!ContainsNear(freed, consumed[c], SPAWN_SPOT_EPSILON))
+                                    freed.Add(consumed[c]);
+                                consumed.RemoveAt(c);
+                            }
+                        }
+                    }
+                }
+                catch (Exception e)
+                {
+                    ModLog.Error("[EnemyJoin] potatura dei consumedSpawns fallita: " + e.Message);
+                }
+            }
+
+            int resurrected = 0;
+            if (freed.Count > 0)
+            {
+                EnemySpawnPoint[] points = UnityEngine.Object.FindObjectsOfType<EnemySpawnPoint>();
+                for (int i = 0; i < points.Length; i++)
+                {
+                    if (points[i] == null || !ContainsNear(freed, points[i].transform.position, SPAWN_POINT_MATCH))
+                        continue;
+                    if (ResurrectSpawnPoint(points[i]))
+                        resurrected++;
+                }
+            }
+
+            // Free enemies (en|...): no spawn point to recreate from; the body is still in the
+            // scene, inactive, and its id is cached against it (cleared at level load only).
+            for (int s = 0; s < stale.Count; s++)
+            {
+                if (stale[s].StartsWith("en|", StringComparison.Ordinal) && ReanimateFreeEnemy(stale[s]))
+                    resurrected++;
+            }
+
+            ModLog.Info($"[EnemyJoin] riconciliate le morti al join: scartate {stale.Count} morti ricevute " +
+                        $"che nessuno dei due annuncia piu' (mie={mine} · peer={peer}) · in attesa " +
+                        $"{pendingBefore}->{_pendingDeaths.Count} · posizioni liberate={freed.Count} · " +
+                        $"riportate in vita={resurrected} · scartate=[{string.Join(", ", stale.ToArray())}]");
+        }
+
+        /// <summary>Tolerance of a spawn-point id (two decimals) against the game's exact positions.</summary>
+        private const float SPAWN_SPOT_EPSILON = 0.05f;
+
+        /// <summary>Same radius within which MarkSpawnPointConsumed resolves an id to its spawn point.</summary>
+        private const float SPAWN_POINT_MATCH = 0.5f;
+
+        private static bool SameSpot(Vector3 a, Vector3 b)
+        {
+            float dx = a.x - b.x;
+            float dy = a.y - b.y;
+            return dx * dx + dy * dy <= SPAWN_SPOT_EPSILON * SPAWN_SPOT_EPSILON;
+        }
+
+        private static bool ContainsNear(List<Vector3> list, Vector3 p, float tolerance)
+        {
+            float t2 = tolerance * tolerance;
+            for (int i = 0; i < list.Count; i++)
+            {
+                float dx = list[i].x - p.x;
+                float dy = list[i].y - p.y;
+                if (dx * dx + dy * dy <= t2)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// T17 — puts a spawn point's enemy back in play after its death was dropped by the join
+        /// reconciliation. The game already concluded the death (OnEntityDie ran, HasEnemySpawned is
+        /// false): the game's OWN CreateEnemy, the same call RespawnDeadEnemies makes. The body was
+        /// only switched off by the mod while the game still had it as spawned (a puppet, whose
+        /// tree is paused): re-enable that body and forget the id cache so the rescan registers it
+        /// again. Never Destroy.
+        /// </summary>
+        private static bool ResurrectSpawnPoint(EnemySpawnPoint point)
+        {
+            if (point == null)
+                return false;
+
+            if (!point.HasEnemySpawned)
+            {
+                point.CreateEnemy();
+                return true;
+            }
+
+            Enemy body = point.SpawnedEnemy;
+            if (body == null || body.gameObject == null)
+                return false;
+
+            // Alive: only the game's off-camera culling switched it off. Nothing was taken away here.
+            if (!body.Status.Dead && body.CurrentLife > 0f)
+                return false;
+
+            _enemyIds.Remove(body);
+            body.Stats.Life.Current = body.Stats.Life.Base;
+            body.Status.Dead = false;
+            body.gameObject.SetActive(true);
+            return true;
+        }
+
+        /// <summary>
+        /// T17 — same for an enemy with no spawn point (<c>en|...</c>): there is nothing to recreate
+        /// from, the body is still in the scene (inactive) and the id lives in <c>_enemyIds</c>.
+        /// Its id is re-inserted as it was, not rebuilt, so the peer's key still matches.
+        /// </summary>
+        private static bool ReanimateFreeEnemy(string id)
+        {
+            Enemy body = null;
+            foreach (KeyValuePair<Enemy, string> pair in _enemyIds)
+            {
+                if (pair.Value == id)
+                {
+                    body = pair.Key;
+                    break;
+                }
+            }
+
+            if (body == null || body.gameObject == null)
+                return false;
+            if (!body.Status.Dead && body.CurrentLife > 0f)
+                return false;
+
+            body.Stats.Life.Current = body.Stats.Life.Base;
+            body.Status.Dead = false;
+            body.gameObject.SetActive(true);
+
+            if (!_enemies.ContainsKey(id))
+            {
+                _enemies.Add(id, body);
+                _ids.Add(id);
+                _idsDirty = true;
+            }
+
+            _registered.Add(body);
+            return true;
         }
 
         /// <summary>
@@ -6900,6 +7192,30 @@ namespace Blasphemous.Multiplayer.Client
             if (string.IsNullOrEmpty(enemyId))
                 return;
 
+            // T17 — THE JOIN-SNAPSHOT FRAMES. "jsnap|begin" opens the peer's snapshot and
+            // "jsnap|end" closes it: every plain death id received in between is part of the peer's
+            // snapshot and is collected for the reconciliation (TryReconcileJoinSnapshot). Both are
+            // recognised before every other branch: these strings are neither deaths nor ids.
+            if (enemyId == JoinSnapshotBegin)
+            {
+                _joinSnapshotOpen = true;
+                _joinSnapshotPeerDeaths.Clear();
+                _joinSnapshotPeerComplete = false;
+                return;
+            }
+
+            if (enemyId == JoinSnapshotEnd)
+            {
+                if (_joinSnapshotOpen)
+                {
+                    _joinSnapshotOpen = false;
+                    _joinSnapshotPeerComplete = true;
+                    TryReconcileJoinSnapshot();
+                }
+
+                return;
+            }
+
             // A break announcement, not a death - recognised BEFORE anything below runs.
             //
             // This channel carries free-form strings: spawn-point deaths arrive as "sp|...".
@@ -6997,6 +7313,11 @@ namespace Blasphemous.Multiplayer.Client
                     ApplyBossDeath(bossId);
                 return;
             }
+
+            // T17 — all that is left on this channel is a death; while the peer's snapshot is open
+            // it is one of the deaths the peer announces (births were handled above).
+            if (_joinSnapshotOpen)
+                _joinSnapshotPeerDeaths.Add(enemyId);
 
             _pendingDeaths.Add(enemyId);
             // T13 — a death cancels a birth announcement still waiting for its enemy: the body that
