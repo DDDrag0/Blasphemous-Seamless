@@ -23,6 +23,13 @@ namespace Blasphemous.Multiplayer.Client.Players
 
         public void LevelLoaded(string scene)
         {
+            // T6 — a new level is a new generation. The avatars of the old room are all removed right
+            // below, so an absence from here on is a NEW absence and must be allowed to speak once;
+            // a marker left over from the previous room would suppress it. The reset happens before
+            // RemoveAllActivePlayers (which does not touch the marker) and is logged even when the
+            // forgotten count is zero, so "nothing to forget" cannot be read as "the reset did not run".
+            ResetMissingActivePlayersForNewLevel(scene);
+
             // Remove all existing player objects and nametags
             RemoveAllActivePlayers();
 
@@ -230,8 +237,25 @@ namespace Blasphemous.Multiplayer.Client.Players
 
         #region Active players
 
-        /// <summary>Names already warned about, so FindActivePlayer logs the miss once per absence.</summary>
+        /// <summary>
+        /// Names already warned about, so FindActivePlayer logs the miss once per absence IN THE
+        /// CURRENT LEVEL GENERATION (cleared when the avatar is created again and on every level load).
+        /// </summary>
         private readonly HashSet<string> _missingActivePlayersReported = new HashSet<string>();
+
+        /// <summary>
+        /// T6 — the "Couldn't find active player" guard belongs to ONE level generation, not to the
+        /// whole session: a new load is a new absence. Returns nothing; the count is in the line, zero
+        /// included. Not to be confused with <c>_missingPlayersReported</c> (connected players, session
+        /// scoped by design: the registry is not rebuilt by a level load).
+        /// </summary>
+        private void ResetMissingActivePlayersForNewLevel(string scene)
+        {
+            int forgotten = _missingActivePlayersReported.Count;
+            _missingActivePlayersReported.Clear();
+            ModLog.Info($"[Assenza] nuovo livello {scene}: guardia 'Couldn't find active player' " +
+                        $"azzerata (dimenticati {forgotten} nomi; la prossima assenza parla di nuovo)");
+        }
 
         // Same search as FindActivePlayer, without the warning. For the per-frame polls (nametag
         // position, corpse-follow target), where a missing avatar is an ordinary state - the peer is
@@ -269,7 +293,8 @@ namespace Blasphemous.Multiplayer.Client.Players
 
             // Misses are throttled per name per absence, like FindConnectedPlayer: the callers that
             // run every frame already use the quiet search; a real miss still speaks once. The flag
-            // is cleared when the object is (re)created, so a later disappearance is reported again.
+            // is cleared when the object is (re)created and on every level load (T6: the guard is per
+            // level generation, not per session), so a later absence is reported again.
             if (_missingActivePlayersReported.Add(name))
                 ModLog.Warn("Couldn't find active player: " + name +
                             " (only once per name until it is created again)");
