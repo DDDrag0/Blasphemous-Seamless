@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
 using Gameplay.GameControllers.Entities;
+using Gameplay.GameControllers.Entities.Animations;
 using Gameplay.GameControllers.Enemies.Framework.Damage;
 using Gameplay.GameControllers.Penitent;
 using Gameplay.GameControllers.Penitent.Attack;
@@ -24,6 +25,7 @@ using System;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace Blasphemous.Multiplayer.Client
 {
@@ -77,6 +79,14 @@ namespace Blasphemous.Multiplayer.Client
             public Vector2 Position;
             public float Life;
             public int AnimState;
+
+            /// <summary>
+            /// NU8 — the Animator-parameter snapshot last SENT for this enemy (the same bytes that
+            /// rode the last EnemyUpdate). Only used to decide whether the next tick has something
+            /// new to transmit: a parameter that changed without a state change must still go out.
+            /// </summary>
+            public byte[] AnimParams;
+
             public float LastSweep;
 
             /// <summary>
@@ -1962,6 +1972,8 @@ namespace Blasphemous.Multiplayer.Client
                 return;
 
             _puppetEnemies.Remove(enemy);
+            // NU8 — this graph is the game's again: stop applying the owner's parameters.
+            ForgetWireAnimParamsEnemy(enemy);
             // T3: the wire stops driving visibility the moment this machine owns the enemy again;
             // the game's own SwimmerBehaviour takes over, so the latch must be re-asserted from
             // scratch the next time the enemy becomes a puppet.
@@ -2275,6 +2287,11 @@ namespace Blasphemous.Multiplayer.Client
             _frozenGravityScale.Clear();
             _frozenStateMachines.Clear();
             _frozenCollision.Clear();
+            // NU8 — the puppets' parameter snapshots belong to the scene being unloaded, and the
+            // layout cache is per controller asset (cheap to rebuild for the next scene's prefabs).
+            _wireAnimParams.Clear();
+            _wireAnimParamsInjectors.Clear();
+            _animParamLayouts.Clear();
             _swimmerVisibleSynced.Clear();
             _swimmerVisibilityLog.Clear();
             _bossIds.Clear();
@@ -6019,6 +6036,11 @@ namespace Blasphemous.Multiplayer.Client
             // healthy.
             SettleStuckDeaths();
 
+            // NU8 — last word on the Animator parameters of every puppet, after every Update-phase
+            // writer. The injectors are ALSO covered in-frame by the Postfix; this is the net for
+            // types without one.
+            ReapplyWireAnimatorParams();
+
             // Every frame, so an attack shorter than the snapshot interval is still recorded. Writes
             // only when the state actually changes.
             LogAnimationChanges();
@@ -6255,6 +6277,15 @@ namespace Blasphemous.Multiplayer.Client
                     if (!previous.OwnedByLocal)
                         continue;
 
+                    // NU8 — the controller's persistent parameters, read from the Animator THIS
+                    // machine is simulating. Read every tick the enemy would otherwise be skipped
+                    // for: a parameter can change without the state changing (MID-AIR is raised
+                    // 0.65 s before the jump attack), and that change is exactly what the puppet
+                    // needs. Triggers are not part of the snapshot (see the block near
+                    // ApplyAnimation).
+                    Animator animatorForParams = AnimatorOf(enemy);
+                    byte[] animParams = ReadAnimatorParams(animatorForParams, AnimParamLayoutOf(animatorForParams));
+
                     // Position and life are transmitted for an enemy that is tracked and owned,
                     // whether or not it is currently ACTIVE - and that reversed a real decision.
                     //
@@ -6272,7 +6303,8 @@ namespace Blasphemous.Multiplayer.Client
                         bool changed = Mathf.Abs(previous.Position.x - position.x) > POSITION_EPSILON ||
                                        Mathf.Abs(previous.Position.y - position.y) > POSITION_EPSILON ||
                                        Mathf.Abs(previous.Life - life) > LIFE_EPSILON ||
-                                       previous.AnimState != animState;
+                                       previous.AnimState != animState ||
+                                       !SameBytes(previous.AnimParams, animParams);
 
                         if (!changed)
                             continue;
@@ -6290,6 +6322,7 @@ namespace Blasphemous.Multiplayer.Client
                     previous.Position = position;
                     previous.Life = life;
                     previous.AnimState = animState;
+                    previous.AnimParams = animParams;
                     previous.Orientation = orientation;
                     previous.LastSweep = Time.time;
 
@@ -6301,7 +6334,9 @@ namespace Blasphemous.Multiplayer.Client
                         continue;
 
                     _updatesSent++;
-                    Main.Multiplayer.SendEnemyUpdate(handle, position, life, animState, animTime, _listFingerprint, previous.OwnedByLocal, orientation);
+                    if (animParams != null)
+                        _animParamSnapshotsSent++;
+                    Main.Multiplayer.SendEnemyUpdate(handle, position, life, animState, animTime, _listFingerprint, previous.OwnedByLocal, orientation, animParams);
                 }
                 catch (Exception e)
                 {
@@ -6343,6 +6378,8 @@ namespace Blasphemous.Multiplayer.Client
             _pendingBirths.Remove(id);
             _lastSent.Remove(id);
             _remoteTargets.Remove(id);
+            // NU8 — a dead body's parameter snapshot must not be applied to a later respawn.
+            ForgetWireAnimParams(id);
 
             // The latch goes with the enemy: a respawn is a NEW body and must be able to be forced
             // into its state without being compared to a transition imposed on the one that died.
@@ -6441,8 +6478,13 @@ namespace Blasphemous.Multiplayer.Client
             }
         }
 
-        /// <summary>Position, health and animation state broadcast sent by the host.</summary>
-        public static void ReceiveEnemyUpdate(uint handle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedRemotely, byte orientation)
+        /// <summary>
+        /// Position, health, animation state and (NU8) the owner's Animator-parameter snapshot sent
+        /// by whoever simulates the enemy. <paramref name="raw"/> is the whole payload and
+        /// <paramref name="rawOffset"/> the first byte after the 30-byte base message; older peers
+        /// send no extension there and that is not an error.
+        /// </summary>
+        public static void ReceiveEnemyUpdate(uint handle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedRemotely, byte orientation, byte[] raw = null, int rawOffset = 0)
         {
             _updatesReceived++;
 
@@ -6606,6 +6648,12 @@ namespace Blasphemous.Multiplayer.Client
                 {
                     PauseEnemy(enemy, "remote owns");
 
+                    // NU8 — the owner's Animator parameters, FIRST, so the graph the state below is
+                    // forced into already has the same conditions the owner's graph has. The
+                    // snapshot is also kept for the per-frame re-apply (the puppet's injector keeps
+                    // writing its own GROUNDED etc.).
+                    StoreWireAnimParams(enemy, claimedId, raw, rawOffset);
+
                     // The state is still applied on the non-owner. PauseBehaviour leaves the Animator
                     // running, so idle/walk animate locally anyway, but anything the behaviour tree
                     // would have triggered - attacks, hurt, death - has to come from here. Deliberately
@@ -6651,6 +6699,11 @@ namespace Blasphemous.Multiplayer.Client
                 // latch to drop and nothing to guess.)
                 if (claimedId != null)
                     _animLatch.Remove(claimedId);
+
+                // NU8 — the graph is this machine's again: the owner's parameters must stop being
+                // written over it (a stale snapshot would otherwise fight the local AI).
+                if (claimedId != null)
+                    ForgetWireAnimParams(claimedId);
 
                 ResumeEnemy(enemy);
             }
@@ -7228,6 +7281,566 @@ namespace Blasphemous.Multiplayer.Client
             // beginning. That was the second half of the sliding.
             float time = normalizedTime - Mathf.Floor(normalizedTime);
             animator.Play(stateHash, 0, time);
+        }
+
+        // ============================================================================================
+        // NU8 — THE ANIMATOR'S PERSISTENT PARAMETERS RIDE WITH THE STATE
+        //
+        // THE DEFECT. The wire carried the animator STATE (shortNameHash) and its phase, and
+        // ApplyAnimation forced the state with Animator.Play. For a one-shot that ends on its exit
+        // time that is enough. It is NOT enough for a state whose exits are CONDITIONS on the
+        // controller's persistent parameters: the puppet's graph kept reading its own values. The
+        // game writes some of them EVERY FRAME from the frozen puppet (JarThrowerAnimator writes
+        // GROUNDED from Status.IsGrounded, and REACH_MAX_HEIGHT only while IsAttacking &&
+        // VSpeed < -0.1; SwimmerAnimatorInyector writes GROUNDED too), others were left at
+        // whatever the last local simulation wrote (MID-AIR, ATTACKING, JUMP, ...). So the puppet
+        // left the imposed state on its own, or could never leave a loop whose exit condition
+        // never became true (JarThrower ascendingLoop: measured, REFERTO-3BIS §1; REFERTO-LOTTO-2
+        // §3). The wire said jump_start/ascendingLoop and the puppet was somewhere else.
+        //
+        // THE FIX, GENERIC (no per-boss patch). Every EnemyUpdate from the OWNER carries a compact
+        // snapshot of ALL the controller's non-trigger parameters (Bool, Int, Float): a 5-byte
+        // header (format byte + layout signature) followed by the bools as a bitmask and every
+        // numeric as 4 raw bytes, in the controller's own order. The receiver checks the signature
+        // against ITS controller and writes the values back.
+        //
+        // TRIGGERS ARE DELIBERATELY NOT ON THE WIRE. They are one-shots and Unity exposes no way to
+        // read whether one is pending; sending "true" again later would fire it a second time.
+        // Their EFFECT is already carried by the state the wire forces with Play.
+        //
+        // WHY THE SAME SNAPSHOT IS WRITTEN IN THREE PLACES:
+        //   * on receive: a packet that lands between the injector's Update and the Animator's
+        //     evaluation is in the graph in the same frame as the state forced with Play;
+        //   * in a Postfix of EnemyAnimatorInyector.Update (EnemyAnimatorInyectorPuppetParamsPatch):
+        //     that Update writes GROUNDED (and REACH_MAX_HEIGHT / IS_PARRIED / TARGET_IN_LINE for
+        //     some types) from the FROZEN local physics AFTER our OnLateUpdate write of the
+        //     previous frame and BEFORE the Animator evaluates. Without this the wrong value is
+        //     what the controller sees every frame - the Unity player loop evaluates the Animator
+        //     in PreLateUpdate, before ScriptRunBehaviourLateUpdate;
+        //   * once per frame in UpdateCore (called by Multiplayer.OnLateUpdate): the last word for
+        //     types with no EnemyAnimatorInyector, or with a local writer outside the injector.
+        // Only puppets are written (IsPuppet), and a snapshot is dropped when this machine takes
+        // the enemy back (ResumeEnemy), forgets it (ForgetEnemy) or the level changes.
+        //
+        // THE WIRE IS APPEND-ONLY. The extension sits after the 30 bytes every receiver already
+        // reads: an older receiver ignores it, and an older sender's 30-byte packet makes the new
+        // receiver drop the stored snapshot and behave exactly as before. The server relays
+        // EnemyUpdate verbatim, so it does not change. PROTOCOL_VERSION does NOT change.
+        // ============================================================================================
+
+        /// <summary>Format byte the extension starts with; any other value is ignored as unknown.</summary>
+        private const byte ANIM_PARAM_FORMAT = 1;
+
+        /// <summary>
+        /// The controller's parameter layout, cached per controller. Bool and numeric parameters are
+        /// kept in the controller's order (the same order on both machines for the same prefab);
+        /// the signature covers that order AND the types, so a mismatched controller is refused
+        /// instead of writing values to the wrong parameters.
+        /// </summary>
+        private sealed class AnimParamLayout
+        {
+            public int Signature;
+            public int[] BoolHashes;
+            public string[] BoolNames;
+            public int[] NumericHashes;
+            public string[] NumericNames;
+            public bool[] NumericIsInt;
+            public int BoolMaskBytes;
+            public int TotalBytes;
+        }
+
+        private static readonly Dictionary<RuntimeAnimatorController, AnimParamLayout> _animParamLayouts =
+            new Dictionary<RuntimeAnimatorController, AnimParamLayout>();
+
+        private static AnimParamLayout AnimParamLayoutOf(Animator animator)
+        {
+            if (animator == null)
+                return null;
+
+            RuntimeAnimatorController controller = animator.runtimeAnimatorController;
+            if (controller == null)
+                return null;
+
+            AnimParamLayout cached;
+            if (_animParamLayouts.TryGetValue(controller, out cached))
+                return cached; // may be null: a layout that could not be read is not retried per packet
+
+            AnimParamLayout layout = null;
+            try
+            {
+                AnimatorControllerParameter[] parameters = animator.parameters;
+                if (parameters != null)
+                {
+                    List<int> boolHashes = new List<int>();
+                    List<string> boolNames = new List<string>();
+                    List<int> numericHashes = new List<int>();
+                    List<string> numericNames = new List<string>();
+                    List<bool> numericIsInt = new List<bool>();
+
+                    int signature = unchecked((int)2166136261u);
+                    signature = unchecked((signature ^ parameters.Length) * 16777619);
+
+                    for (int i = 0; i < parameters.Length; i++)
+                    {
+                        AnimatorControllerParameter p = parameters[i];
+                        if (p == null)
+                            continue;
+
+                        signature = unchecked((signature ^ p.nameHash) * 16777619);
+                        signature = unchecked((signature ^ (int)p.type) * 16777619);
+
+                        switch (p.type)
+                        {
+                            case AnimatorControllerParameterType.Bool:
+                                boolHashes.Add(p.nameHash);
+                                boolNames.Add(p.name);
+                                break;
+                            case AnimatorControllerParameterType.Int:
+                                numericHashes.Add(p.nameHash);
+                                numericNames.Add(p.name);
+                                numericIsInt.Add(true);
+                                break;
+                            case AnimatorControllerParameterType.Float:
+                                numericHashes.Add(p.nameHash);
+                                numericNames.Add(p.name);
+                                numericIsInt.Add(false);
+                                break;
+                            // Trigger: one-shot, never sent. See the block header.
+                        }
+                    }
+
+                    layout = new AnimParamLayout();
+                    layout.Signature = signature;
+                    layout.BoolHashes = boolHashes.ToArray();
+                    layout.BoolNames = boolNames.ToArray();
+                    layout.NumericHashes = numericHashes.ToArray();
+                    layout.NumericNames = numericNames.ToArray();
+                    layout.NumericIsInt = numericIsInt.ToArray();
+                    layout.BoolMaskBytes = (layout.BoolHashes.Length + 7) / 8;
+                    layout.TotalBytes = 5 + layout.BoolMaskBytes + layout.NumericHashes.Length * 4;
+                }
+            }
+            catch (Exception e)
+            {
+                layout = null;
+                ModLog.Error($"[AnimParam] lettura dei parametri dell'Animator fallita: " +
+                             $"{e.GetType().Name} - {e.Message}");
+            }
+
+            _animParamLayouts[controller] = layout;
+            return layout;
+        }
+
+        /// <summary>
+        /// Reads the owner's persistent parameters into the snapshot that rides on EnemyUpdate.
+        /// Returns null when there is no Animator / controller; the packet is then the old 30 bytes.
+        /// </summary>
+        private static byte[] ReadAnimatorParams(Animator animator, AnimParamLayout layout)
+        {
+            if (animator == null || layout == null)
+                return null;
+
+            byte[] data = new byte[layout.TotalBytes];
+            data[0] = ANIM_PARAM_FORMAT;
+            Buffer.BlockCopy(BitConverter.GetBytes(layout.Signature), 0, data, 1, 4);
+
+            for (int i = 0; i < layout.BoolHashes.Length; i++)
+            {
+                if (animator.GetBool(layout.BoolHashes[i]))
+                    data[5 + (i >> 3)] |= (byte)(1 << (i & 7));
+            }
+
+            int at = 5 + layout.BoolMaskBytes;
+            for (int i = 0; i < layout.NumericHashes.Length; i++)
+            {
+                byte[] raw = layout.NumericIsInt[i]
+                    ? BitConverter.GetBytes(animator.GetInteger(layout.NumericHashes[i]))
+                    : BitConverter.GetBytes(animator.GetFloat(layout.NumericHashes[i]));
+                Buffer.BlockCopy(raw, 0, data, at, 4);
+                at += 4;
+            }
+
+            return data;
+        }
+
+        /// <summary>One snapshot received from the owner, parsed against THIS machine's layout.</summary>
+        private sealed class WireAnimParams
+        {
+            public Enemy Enemy;
+            public RuntimeAnimatorController Controller;
+            public AnimParamLayout Layout;
+            public int Signature;
+            public bool[] Bools;
+            public float[] Floats;
+            public int[] Ints;
+            public EnemyAnimatorInyector[] Injectors;
+            public float LoggedAt;
+            public string LastLoggedKey;
+            public int Suppressed;
+        }
+
+        private static readonly Dictionary<string, WireAnimParams> _wireAnimParams =
+            new Dictionary<string, WireAnimParams>();
+
+        /// <summary>
+        /// Which enemy each <c>EnemyAnimatorInyector</c> belongs to, for the Update Postfix. The
+        /// Postfix needs the owner's values in the SAME frame, right after the injector wrote its
+        /// own (frozen) ones; the per-frame re-apply in UpdateCore would be too late for the
+        /// current Animator evaluation.
+        /// </summary>
+        private static readonly Dictionary<EnemyAnimatorInyector, string> _wireAnimParamsInjectors =
+            new Dictionary<EnemyAnimatorInyector, string>();
+
+        private static int _animParamSnapshotsSent;
+        private static int _animParamSnapshotsReceived;
+        private static int _animParamSnapshotsDiscarded;
+        private static int _animParamLayoutMismatches;
+
+        private const float ANIM_PARAM_LOG_COOLDOWN = 0.25f;
+
+        /// <summary>
+        /// True when the two snapshots differ in a DISCRETE value (a bool or an int) or layout. Floats
+        /// (xVelocity, yVelocity) change every packet and are deliberately excluded from the log
+        /// trigger: the session log must stay readable.
+        /// </summary>
+        private static bool SameAnimParamsDiscrete(WireAnimParams a, WireAnimParams b)
+        {
+            if (a == null || b == null)
+                return false;
+            if (a.Signature != b.Signature)
+                return false;
+            if (a.Bools.Length != b.Bools.Length)
+                return false;
+
+            for (int i = 0; i < a.Bools.Length; i++)
+            {
+                if (a.Bools[i] != b.Bools[i])
+                    return false;
+            }
+
+            for (int i = 0; i < a.Layout.NumericHashes.Length; i++)
+            {
+                if (!a.Layout.NumericIsInt[i])
+                    continue;
+                if (a.Ints[i] != b.Ints[i])
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static string DescribeAnimParams(WireAnimParams p)
+        {
+            AnimParamLayout layout = p.Layout;
+            StringBuilder sb = new StringBuilder();
+
+            for (int i = 0; i < layout.BoolNames.Length; i++)
+            {
+                if (sb.Length > 0)
+                    sb.Append(' ');
+                sb.Append(layout.BoolNames[i]).Append('=').Append(p.Bools[i] ? "True" : "False");
+            }
+
+            for (int i = 0; i < layout.NumericNames.Length; i++)
+            {
+                if (sb.Length > 0)
+                    sb.Append(' ');
+                sb.Append(layout.NumericNames[i]).Append('=');
+                sb.Append(layout.NumericIsInt[i]
+                    ? p.Ints[i].ToString(CultureInfo.InvariantCulture)
+                    : p.Floats[i].ToString("F2", CultureInfo.InvariantCulture));
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// The [AnimParam] marker: what the wire now carries for this puppet, and therefore what the
+        /// puppet's graph is being given. This is the line that lets the next session answer, per
+        /// enemy, whether REACH_MAX_HEIGHT / MID-AIR / GROUNDED arrived when the owner's
+        /// [EnemyAnim] showed the jump. One line per discrete change, rate-limited per enemy.
+        /// </summary>
+        private static void LogAnimParamSnapshot(Enemy enemy, string id, WireAnimParams p)
+        {
+            try
+            {
+                string key = DescribeAnimParams(p);
+                bool first = p.LastLoggedKey == null;
+                if (!first && p.LastLoggedKey == key)
+                    return;
+
+                if (!first && Time.time - p.LoggedAt < ANIM_PARAM_LOG_COOLDOWN)
+                {
+                    p.Suppressed++;
+                    return;
+                }
+
+                int suppressed = p.Suppressed;
+                p.LastLoggedKey = key;
+                p.LoggedAt = Time.time;
+                p.Suppressed = 0;
+
+                Vector3 pos = enemy == null ? Vector3.zero : enemy.transform.position;
+                ModLog.Info($"[AnimParam] {ShortId(id)} ricevuti: {key} firma={p.Signature} " +
+                            $"saltate={suppressed} pos=({pos.x:F1},{pos.y:F1}) " +
+                            $"mia={(IsHost ? "host" : "client")} t={Tempo()}");
+            }
+            catch (Exception)
+            {
+                // A marker must never cost the packet.
+            }
+        }
+
+        private static WireAnimParams ParseAnimatorParams(byte[] data, int offset, AnimParamLayout layout,
+                                                          Enemy enemy, Animator animator)
+        {
+            if (data == null || layout == null || animator == null)
+                return null;
+            if (offset < 0 || data.Length - offset < 5)
+                return null;
+            if (data[offset] != ANIM_PARAM_FORMAT)
+                return null;
+
+            int signature = BitConverter.ToInt32(data, offset + 1);
+            if (signature != layout.Signature)
+            {
+                if (_animParamLayoutMismatches++ == 0)
+                {
+                    ModLog.Info($"[AnimParam] firma del controller diversa: ricevuta={signature} " +
+                                $"locale={layout.Signature} - parametri del peer ignorati");
+                }
+                return null;
+            }
+
+            if (data.Length - offset < layout.TotalBytes)
+                return null;
+
+            WireAnimParams p = new WireAnimParams();
+            p.Enemy = enemy;
+            p.Controller = animator.runtimeAnimatorController;
+            p.Layout = layout;
+            p.Signature = signature;
+
+            p.Bools = new bool[layout.BoolHashes.Length];
+            for (int i = 0; i < p.Bools.Length; i++)
+                p.Bools[i] = (data[offset + 5 + (i >> 3)] & (1 << (i & 7))) != 0;
+
+            p.Floats = new float[layout.NumericHashes.Length];
+            p.Ints = new int[layout.NumericHashes.Length];
+            int at = offset + 5 + layout.BoolMaskBytes;
+            for (int i = 0; i < layout.NumericHashes.Length; i++)
+            {
+                if (layout.NumericIsInt[i])
+                    p.Ints[i] = BitConverter.ToInt32(data, at);
+                else
+                    p.Floats[i] = BitConverter.ToSingle(data, at);
+                at += 4;
+            }
+
+            return p;
+        }
+
+        /// <summary>
+        /// Stores the snapshot that arrived with an update and applies it at once, in the same frame
+        /// as the state forced by ApplyAnimation. An absent or unusable extension drops any older
+        /// snapshot: an old peer keeps the old behaviour, and a changed controller is never written
+        /// through a stale layout.
+        /// </summary>
+        private static void StoreWireAnimParams(Enemy enemy, string id, byte[] data, int offset)
+        {
+            if (enemy == null || string.IsNullOrEmpty(id))
+                return;
+            if (data == null || offset < 0 || data.Length <= offset)
+            {
+                ForgetWireAnimParams(id);
+                return;
+            }
+
+            Animator animator = AnimatorOf(enemy);
+            AnimParamLayout layout = AnimParamLayoutOf(animator);
+            WireAnimParams parsed = ParseAnimatorParams(data, offset, layout, enemy, animator);
+            if (parsed == null)
+            {
+                _animParamSnapshotsDiscarded++;
+                ForgetWireAnimParams(id);
+                return;
+            }
+
+            _animParamSnapshotsReceived++;
+
+            WireAnimParams previous;
+            _wireAnimParams.TryGetValue(id, out previous);
+            bool discreteChanged = !SameAnimParamsDiscrete(previous, parsed);
+
+            if (previous != null)
+            {
+                parsed.LoggedAt = previous.LoggedAt;
+                parsed.LastLoggedKey = previous.LastLoggedKey;
+                parsed.Suppressed = previous.Suppressed;
+                parsed.Injectors = ReferenceEquals(previous.Enemy, enemy)
+                    ? previous.Injectors
+                    : null;
+            }
+
+            if (parsed.Injectors == null)
+                parsed.Injectors = enemy.GetComponentsInChildren<EnemyAnimatorInyector>(true);
+
+            _wireAnimParams[id] = parsed;
+            for (int i = 0; i < parsed.Injectors.Length; i++)
+            {
+                if (parsed.Injectors[i] != null)
+                    _wireAnimParamsInjectors[parsed.Injectors[i]] = id;
+            }
+
+            if (discreteChanged)
+                LogAnimParamSnapshot(enemy, id, parsed);
+
+            ApplyAnimatorParams(animator, parsed);
+        }
+
+        /// <summary>
+        /// Writes the snapshot into the puppet's Animator. Parameters the controller drives from a
+        /// curve are left alone (Unity ignores scripts on them); everything else is the owner's
+        /// value, which is what the game itself would have written had this machine been simulating.
+        /// </summary>
+        private static void ApplyAnimatorParams(Animator animator, WireAnimParams p)
+        {
+            if (animator == null || p == null)
+                return;
+            if (animator.runtimeAnimatorController == null ||
+                animator.runtimeAnimatorController != p.Controller)
+                return; // the controller changed under the snapshot: not our graph any more
+
+            AnimParamLayout layout = p.Layout;
+            for (int i = 0; i < layout.BoolHashes.Length; i++)
+            {
+                int hash = layout.BoolHashes[i];
+                if (animator.IsParameterControlledByCurve(hash))
+                    continue;
+                animator.SetBool(hash, p.Bools[i]);
+            }
+
+            for (int i = 0; i < layout.NumericHashes.Length; i++)
+            {
+                int hash = layout.NumericHashes[i];
+                if (animator.IsParameterControlledByCurve(hash))
+                    continue;
+                if (layout.NumericIsInt[i])
+                    animator.SetInteger(hash, p.Ints[i]);
+                else
+                    animator.SetFloat(hash, p.Floats[i]);
+            }
+        }
+
+        /// <summary>Drops the snapshot of an id (and its injector mappings).</summary>
+        private static void ForgetWireAnimParams(string id)
+        {
+            if (string.IsNullOrEmpty(id))
+                return;
+
+            WireAnimParams p;
+            if (!_wireAnimParams.TryGetValue(id, out p))
+                return;
+
+            _wireAnimParams.Remove(id);
+
+            if (p != null && p.Injectors != null)
+            {
+                for (int i = 0; i < p.Injectors.Length; i++)
+                {
+                    EnemyAnimatorInyector injector = p.Injectors[i];
+                    string mapped;
+                    if (injector != null && _wireAnimParamsInjectors.TryGetValue(injector, out mapped) &&
+                        mapped == id)
+                        _wireAnimParamsInjectors.Remove(injector);
+                }
+            }
+        }
+
+        /// <summary>Drops the snapshot of an enemy instance (ownership taken back / forgetting).</summary>
+        private static void ForgetWireAnimParamsEnemy(Enemy enemy)
+        {
+            if (enemy == null || _wireAnimParams.Count == 0)
+                return;
+
+            string found = null;
+            foreach (KeyValuePair<string, WireAnimParams> entry in _wireAnimParams)
+            {
+                if (entry.Value != null && ReferenceEquals(entry.Value.Enemy, enemy))
+                {
+                    found = entry.Key;
+                    break;
+                }
+            }
+
+            if (found != null)
+                ForgetWireAnimParams(found);
+        }
+
+        /// <summary>Per-frame last word for every puppet that has a snapshot.</summary>
+        private static void ReapplyWireAnimatorParams()
+        {
+            if (_wireAnimParams.Count == 0)
+                return;
+
+            foreach (KeyValuePair<string, WireAnimParams> entry in _wireAnimParams)
+            {
+                WireAnimParams p = entry.Value;
+                if (p == null || p.Enemy == null || !IsPuppet(p.Enemy))
+                    continue;
+                ApplyAnimatorParams(AnimatorOf(p.Enemy), p);
+            }
+        }
+
+        /// <summary>
+        /// Called by the Postfix of <c>EnemyAnimatorInyector.Update</c>, immediately after the
+        /// injector wrote its own (frozen) values and before the Animator evaluates. Never throws:
+        /// a sync write must not break the game's injector.
+        /// </summary>
+        internal static void ReapplyWireAnimatorParamsAfterInjector(EnemyAnimatorInyector injector)
+        {
+            try
+            {
+                if (injector == null || _wireAnimParamsInjectors.Count == 0)
+                    return;
+
+                string id;
+                if (!_wireAnimParamsInjectors.TryGetValue(injector, out id))
+                    return;
+
+                WireAnimParams p;
+                if (!_wireAnimParams.TryGetValue(id, out p) || p == null || p.Enemy == null ||
+                    !IsPuppet(p.Enemy))
+                    return;
+
+                ApplyAnimatorParams(AnimatorOf(p.Enemy), p);
+            }
+            catch (Exception)
+            {
+                // Never let a parameter sync abort the game's own Update.
+            }
+        }
+
+        /// <summary>Session total of the NU8 wire snapshots, printed at shutdown like the others.</summary>
+        internal static string AnimParamSummary()
+        {
+            return $"summary sessione: inviati={_animParamSnapshotsSent} " +
+                   $"ricevuti={_animParamSnapshotsReceived} scartati={_animParamSnapshotsDiscarded} " +
+                   $"firmeDiverse={_animParamLayoutMismatches}";
+        }
+
+        private static bool SameBytes(byte[] a, byte[] b)
+        {
+            if (ReferenceEquals(a, b))
+                return true;
+            if (a == null || b == null || a.Length != b.Length)
+                return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                if (a[i] != b[i])
+                    return false;
+            }
+            return true;
         }
 
         // ============================================================================================

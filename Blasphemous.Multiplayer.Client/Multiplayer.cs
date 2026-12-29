@@ -134,6 +134,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // the second criterion (corteDalFilo against corteDalPuppet) go in the tail of the log.
         try { ModLog.Info("[Anim] " + AnimWireWitness.Summary()); } catch { }
 
+        // NU8: the [AnimParam] lines are rate-limited per enemy; the session totals say whether the
+        // parameter snapshots were actually sent, received and discarded (layout mismatch / old peer).
+        try { ModLog.Info("[AnimParam] " + EnemySyncManager.AnimParamSummary()); } catch { }
+
         DeathCorpseFollow.Reset();
     }
 
@@ -322,7 +326,9 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
     }
 
     // Enemy sync network helpers
-    public void SendEnemyUpdate(uint enemyHandle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedBySender, byte orientation) => NetworkManager.SendEnemyUpdate(enemyHandle, position, currentLife, animState, animTime, fingerprint, ownedBySender, orientation);
+    // NU8: animatorParameters is the owner's Animator-parameter snapshot (append-only extension of
+    // EnemyUpdate; may be null for an enemy without an Animator).
+    public void SendEnemyUpdate(uint enemyHandle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedBySender, byte orientation, byte[] animatorParameters) => NetworkManager.SendEnemyUpdate(enemyHandle, position, currentLife, animState, animTime, fingerprint, ownedBySender, orientation, animatorParameters);
 
     // Used for both directions (peer→host request, host→peers broadcast). The three extra bytes
     // carry damage type, element and flags so the receiver rebuilds the same Hit and the correct

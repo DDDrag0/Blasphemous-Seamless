@@ -799,7 +799,7 @@ namespace Blasphemous.Multiplayer.Client.Network
         // index breaks as soon as the two machines hold lists of different sizes; a content-derived
         // handle is computed independently on each machine.
 
-        public void SendEnemyUpdate(uint handle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedBySender, byte orientation)
+        public void SendEnemyUpdate(uint handle, Vector2 position, float currentLife, int animState, float animTime, int fingerprint, bool ownedBySender, byte orientation, byte[] animatorParameters)
         {
             List<byte> bytes = new();
             bytes.AddRange(BitConverter.GetBytes(handle));
@@ -811,6 +811,13 @@ namespace Blasphemous.Multiplayer.Client.Network
             bytes.AddRange(BitConverter.GetBytes(fingerprint));
             bytes.Add((byte)(ownedBySender ? 1 : 0));
             bytes.Add(orientation);
+            // NU8 — APPEND-ONLY extension: the owner's Animator-parameter snapshot. Every receiver
+            // already reads the first 30 bytes and ignores whatever follows, and the server relays
+            // this message verbatim (opaque), so no PROTOCOL_VERSION change is needed. A receiver
+            // built before this extension simply keeps the old behaviour; a new receiver tolerates
+            // an older sender's 30-byte packet (it drops the stored snapshot).
+            if (animatorParameters != null && animatorParameters.Length > 0)
+                bytes.AddRange(animatorParameters);
             // Unreliable: the freeze message - 30 B x 20 Hz x N enemies. On the reliable class it
             // would fill the send buffer in under a second; the next copy is within 50 ms.
             QueueMesssage(bytes.ToArray(), NetworkType.EnemyUpdate, TransportClass.Unreliable);
@@ -828,7 +835,9 @@ namespace Blasphemous.Multiplayer.Client.Network
             bool ownedBySender = data[28] == 1;
             byte orientation = data[29];
 
-            EnemySyncManager.ReceiveEnemyUpdate(handle, new Vector2(xpos, ypos), currentLife, animState, animTime, fingerprint, ownedBySender, orientation);
+            // NU8 — the parameter snapshot (if present) starts at byte 30; the whole payload and
+            // the offset are passed so the parser needs no copy per packet.
+            EnemySyncManager.ReceiveEnemyUpdate(handle, new Vector2(xpos, ypos), currentLife, animState, animTime, fingerprint, ownedBySender, orientation, data, 30);
         }
 
         /// <summary>
