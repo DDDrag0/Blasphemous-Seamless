@@ -821,11 +821,18 @@ namespace Blasphemous.Multiplayer.Client
         public static bool IsReplicatingBonfire { get { return _replicatingBonfire; } }
 
         /// <summary>
-        /// Every death this machine has announced, so a joiner can be told about them even when the
-        /// announcer is no longer in the room. Not cleared on level load - crossing a level is exactly
-        /// the case this exists for. Cleared wherever the GAME forgets its own consumed list (bonfire
-        /// respawn, reset after death or save load), because at that point the enemies really are
-        /// alive again on both machines. Only deaths made while connected are recorded.
+        /// THE DEATH TABLE this machine remembers: a joiner can be told about these deaths even
+        /// when the machine is no longer in the room. Not cleared on level load - crossing a level
+        /// is exactly the case this exists for. Cleared wherever the GAME forgets its own consumed
+        /// list (bonfire respawn, reset after death or save load), because at that point the
+        /// enemies really are alive again on both machines.
+        ///
+        /// T18 — HOST-AUTHORITATIVE. A death made while connected is recorded by the killing
+        /// machine (the send loop). On the HOST this set ALSO receives every death announced by
+        /// the joiner (ReceiveEnemyDeathGlobal): the game's consumed list only covers the loaded
+        /// scene, while the host must remember a death of ANY scene in its snapshot. The host's
+        /// Prie-Dieu clears this set together with the consumed list, so the host's reset empties
+        /// the table for everyone. The joiner adopts this table at join (AdoptHostDeathTable).
         /// </summary>
         private static readonly HashSet<string> _announcedDeaths = new HashSet<string>();
 
@@ -855,8 +862,26 @@ namespace Blasphemous.Multiplayer.Client
         // and no PROTOCOL_VERSION change. Sent only in a two-player session (the mode this mod
         // targets): the channel does not say WHO sent a string, so with more peers "the peer's
         // snapshot" would not be a well-defined set.
+        //
+        // T18 — THE HOST'S TABLE WINS. In the two-player session the same frames are now sent
+        // only by the HOST, with the authority marker inside, and the joiner ADOPTS the host's
+        // list: it clears its own consumedSpawns/_pendingDeaths/_announcedDeaths, revives what
+        // the host says is alive and applies what the host says is dead. The union below stays
+        // for 3+ players and for a peer with an older build: an old HOST sends no marker (the
+        // client sends its own T17 snapshot and both union), an old CLIENT still sends its frame
+        // (the T18 host still unions it, exactly as in T17).
         private const string JoinSnapshotBegin = "jsnap|begin";
         private const string JoinSnapshotEnd = "jsnap|end";
+
+        /// <summary>
+        /// T18 — the HOST's authority marker, sent INSIDE its begin/end frame right after the
+        /// begin. It is the EMPTY birth announcement ("nato|") on purpose: a build older than T18
+        /// already routes it to ReceiveBirth(null), which returns with no effect at all (no death
+        /// memory, no id, no log), so that build ignores it and keeps its old behaviour. A T18
+        /// machine recognises it and knows the snapshot comes from a T18 host. Same channel, same
+        /// frames: no new NetworkType and no PROTOCOL_VERSION change.
+        /// </summary>
+        private const string JoinSnapshotAuthority = "nato|";
 
         /// <summary>The death ids THIS machine sent in its latest join snapshot.</summary>
         private static readonly HashSet<string> _joinSnapshotMyDeaths = new HashSet<string>();
@@ -872,6 +897,13 @@ namespace Blasphemous.Multiplayer.Client
 
         /// <summary>The peer's snapshot is complete; waiting only for this machine's own snapshot.</summary>
         private static bool _joinSnapshotPeerComplete;
+
+        /// <summary>
+        /// T18 — the peer that sent the frame being received / just completed announced itself as
+        /// an AUTHORITATIVE HOST (the marker inside its begin/end frame). Without it the peer is
+        /// an older build or an old client: the T17 union path stays in force.
+        /// </summary>
+        private static bool _joinSnapshotPeerHasAuthority;
 
         /// <summary>Enemies already reported as dead by the diagnostic snapshot, so each death is logged once.</summary>
         private static readonly HashSet<string> _killLogged = new HashSet<string>();
@@ -1516,6 +1548,20 @@ namespace Blasphemous.Multiplayer.Client
             bool wasHost = _isHost;
             _isHost = isHost;
             ModLog.Info($"[EnemySync] Host role: {isHost}");
+
+            // T18 — a disconnect throws away a half-received or not-yet-consumed join frame: a
+            // complete snapshot of the PREVIOUS session must never be adopted on the next join.
+            // SetHost(false) is what Multiplayer.OnDisconnect calls, and there IsConnected is
+            // already false (NetworkManager.OnDisconnect clears the connection before notifying).
+            if (!Main.Multiplayer.NetworkManager.IsConnected)
+            {
+                _joinSnapshotOpen = false;
+                _joinSnapshotPeerComplete = false;
+                _joinSnapshotPeerHasAuthority = false;
+                _joinSnapshotPeerDeaths.Clear();
+                _joinSnapshotMyDeaths.Clear();
+                _joinSnapshotMineSent = false;
+            }
 
             // Note the asymmetry with IsHost: that property also reports true while offline, so a
             // connected-but-demoted client must be brought in line here.
@@ -4622,11 +4668,18 @@ namespace Blasphemous.Multiplayer.Client
 
         /// <summary>
         /// Re-announces this machine's defeated spawn points, so a player who joins LATER learns
-        /// about deaths that happened before it was connected. A death is normally a live event
-        /// (SendEnemyKill/SendEnemyDeathGlobal sit inside UpdateCore, which returns while
-        /// disconnected), so it is never retried; the joiner keeps a living copy. Every machine
-        /// announces its OWN list; the union is the correct result, because letting one impose its
-        /// list would erase the other's kills.
+        /// about deaths that happened before it was connected.
+        ///
+        /// T17 — in a two-player session the announcement is framed (jsnap|begin … jsnap|end) and
+        /// carries the births too, even when there is no death at all: the peer must be able to
+        /// tell "my snapshot is empty" from "the snapshot has not arrived".
+        ///
+        /// T18 — THE HOST'S TABLE WINS. In the two-player session ONLY the host sends the death
+        /// snapshot (its table: current-scene consumed spawn points + _announcedDeaths). The
+        /// client sends NO death of its own: it waits for the host's frame and adopts it in
+        /// AdoptHostDeathTable. With 3+ players the pre-T18 behaviour is unchanged (plain ids,
+        /// no frames). An integration with an older build keeps the old behaviour too: see
+        /// OnJoinSnapshotComplete.
         /// </summary>
         public static void AnnounceDeathStateToPeers()
         {
@@ -4660,17 +4713,23 @@ namespace Blasphemous.Multiplayer.Client
                     ids.Add(remembered);
             }
 
-            // T17 — the frames are sent even when there is no death at all: the peer must be able
-            // to tell "my snapshot is empty" (the machine that reset and forgot its kills) from
-            // "the snapshot has not arrived". Both frames ride the same reliable channel, in the
-            // same order as the ids and the births between them.
-            bool reconcile = IsTwoPlayerSession();
-            if (reconcile)
+            bool twoPlayers = IsTwoPlayerSession();
+
+            if (twoPlayers && !IsHost)
             {
-                _joinSnapshotMyDeaths.Clear();
-                for (int i = 0; i < ids.Count; i++)
-                    _joinSnapshotMyDeaths.Add(ids[i]);
-                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotBegin);
+                // T18 — THE JOINER DOES NOT SEND ITS DEATH TABLE. It waits for the host's frame and
+                // adopts it. Its births are not part of the death table and still travel (T13):
+                // inside the T17 snapshot when the host is an old build, on their own when the
+                // host has the authority marker.
+                ModLog.Info($"[EnemyJoin] client: non invio il mio elenco di morti " +
+                            $"({ids.Count} morti locali, {sceneIds.Count} dalla scena) - aspetto la " +
+                            "tabella dell'host (jsnap|begin ... jsnap|end)");
+
+                // The host's frame can complete BEFORE this machine processes the Connection that
+                // adds the host to the player list (the two machines' queues are independent): the
+                // completed frame is kept and processed now that the topology is two-player.
+                OnJoinSnapshotComplete();
+                return;
             }
 
             if (ids.Count == 0)
@@ -4678,21 +4737,44 @@ namespace Blasphemous.Multiplayer.Client
                 ModLog.Info("[EnemyJoin] no death to announce (empty memory, scene with no consumed spawns)");
             }
 
+            if (twoPlayers)
+            {
+                // THE HOST. The same frames as T17, plus the authority marker right after begin.
+                _joinSnapshotMyDeaths.Clear();
+                for (int i = 0; i < ids.Count; i++)
+                    _joinSnapshotMyDeaths.Add(ids[i]);
+                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotBegin);
+                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotAuthority);
+
+                for (int i = 0; i < ids.Count; i++)
+                    Main.Multiplayer.SendEnemyDeathGlobal(ids[i]);
+
+                // And the REVEALED enemies, for the same reason deaths are replayed: the birth
+                // announcement has no memory on the server, so a joiner who was not there would keep
+                // seeing the hidden copy of an enemy that is in play for everybody else.
+                foreach (string born in _announcedBirths)
+                    Main.Multiplayer.SendEnemyDeathGlobal(BirthPrefix + born);
+
+                _joinSnapshotMineSent = true;
+                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotEnd);
+
+                ModLog.Info($"[EnemyJoin] annunciate {ids.Count} morti e {_announcedBirths.Count} nascite " +
+                            $"previous to the new player " +
+                            $"({sceneIds.Count} dalla scena, {ids.Count - sceneIds.Count} dalla memoria)");
+                ModLog.Info($"[EnemyJoin] host: tabella dei morti inviata al joiner " +
+                            $"({ids.Count} morti · marcatore di autorita' T18)");
+
+                // If an OLD client already sent its own frame, the old T17 union completes here.
+                OnJoinSnapshotComplete();
+                return;
+            }
+
+            // NOT A TWO-PLAYER SESSION (3+ players): the pre-T18 behaviour, unchanged.
             for (int i = 0; i < ids.Count; i++)
                 Main.Multiplayer.SendEnemyDeathGlobal(ids[i]);
 
-            // And the REVEALED enemies, for the same reason deaths are replayed: the birth
-            // announcement has no memory on the server, so a joiner who was not there would keep
-            // seeing the hidden copy of an enemy that is in play for everybody else.
             foreach (string born in _announcedBirths)
                 Main.Multiplayer.SendEnemyDeathGlobal(BirthPrefix + born);
-
-            if (reconcile)
-            {
-                _joinSnapshotMineSent = true;
-                Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotEnd);
-                TryReconcileJoinSnapshot();
-            }
 
             ModLog.Info($"[EnemyJoin] annunciate {ids.Count} morti e {_announcedBirths.Count} nascite " +
                         $"previous to the new player " +
@@ -4719,6 +4801,241 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
+        /// T18 — A COMPLETE PEER SNAPSHOT IS NOW DECIDED HERE. Called when the peer's end frame
+        /// arrives and, for the joiner, again when the Connection that completes the two-player
+        /// topology is processed (the host's frame can arrive first: the completed frame is kept
+        /// and processed here, so the order of the two packet queues does not matter).
+        ///
+        ///  · client + host with the authority marker → ADOPT the host's table (AdoptHostDeathTable)
+        ///  · client + host WITHOUT it (old build) → old T17 behaviour: the client sends its own
+        ///    framed snapshot and both sides reconcile on the union
+        ///  · host → the old T17 union, which completes only if an OLD client sent its own frame.
+        ///    A T18 client sends no frame, so the host never unions anything: its table stands.
+        ///  · not two players → nothing (old behaviour).
+        /// </summary>
+        private static void OnJoinSnapshotComplete()
+        {
+            if (!_joinSnapshotPeerComplete)
+                return;
+
+            if (!IsTwoPlayerSession())
+                return;
+
+            if (!IsHost)
+            {
+                if (_joinSnapshotPeerHasAuthority)
+                {
+                    AdoptHostDeathTable();
+                    return;
+                }
+
+                if (!_joinSnapshotMineSent)
+                {
+                    ModLog.Info("[EnemyJoin] host con build precedente (nessun marcatore di autorita'): " +
+                                "invio il mio snapshot e riconcilio sull'unione come in T17");
+                    SendOwnJoinSnapshot();
+                }
+            }
+
+            TryReconcileJoinSnapshot();
+        }
+
+        /// <summary>
+        /// T17 — the joiner's own framed snapshot, used only when the host is an OLD build (its
+        /// frame carries no authority marker). Exact old format: begin, ids, births, end. The host
+        /// has already sent its own frame, so the T17 union completes at the end of this method.
+        /// </summary>
+        private static void SendOwnJoinSnapshot()
+        {
+            List<string> sceneIds = ConsumedSpawnPointIds();
+            List<string> ids = new List<string>(sceneIds);
+            HashSet<string> seen = new HashSet<string>(sceneIds);
+
+            foreach (string remembered in _announcedDeaths)
+            {
+                if (seen.Add(remembered))
+                    ids.Add(remembered);
+            }
+
+            _joinSnapshotMyDeaths.Clear();
+            for (int i = 0; i < ids.Count; i++)
+                _joinSnapshotMyDeaths.Add(ids[i]);
+
+            Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotBegin);
+            for (int i = 0; i < ids.Count; i++)
+                Main.Multiplayer.SendEnemyDeathGlobal(ids[i]);
+            foreach (string born in _announcedBirths)
+                Main.Multiplayer.SendEnemyDeathGlobal(BirthPrefix + born);
+
+            _joinSnapshotMineSent = true;
+            Main.Multiplayer.SendEnemyDeathGlobal(JoinSnapshotEnd);
+
+            ModLog.Info($"[EnemyJoin] annunciate {ids.Count} morti e {_announcedBirths.Count} nascite " +
+                        $"previous to the new player " +
+                        $"({sceneIds.Count} dalla scena, {ids.Count - sceneIds.Count} dalla memoria)");
+        }
+
+        /// <summary>
+        /// T13 — the joiner's REVEALED enemies, announced to the host when the joiner has adopted
+        /// the host's table. Births are not deaths and are not part of the adopted table.
+        /// </summary>
+        private static void SendOwnBirths()
+        {
+            foreach (string born in _announcedBirths)
+                Main.Multiplayer.SendEnemyDeathGlobal(BirthPrefix + born);
+        }
+
+        /// <summary>
+        /// T18 — THE JOINER ADOPTS THE HOST'S DEATH TABLE.
+        ///
+        /// The host's table is the set of death ids received between its jsnap|begin and jsnap|end.
+        /// The joiner's own death memory is wiped (the GAME's consumedSpawns through the same
+        /// reflection T17 already uses, then _pendingDeaths and _announcedDeaths) and the host's
+        /// list is applied from scratch:
+        ///   · a spawn point of the CURRENT scene the host lists stays dead: the id is replayed
+        ///     through ReceiveEnemyDeathGlobal (the T8/T16-safe receiver: memory, game's consumed
+        ///     list, wall repair, no squatter) and the local live copy is taken down;
+        ///   · a spawn point the host does NOT list but that is dead here is brought back to life
+        ///     now with the T17 helpers (CreateEnemy / reactivation; never Destroy). Spawn points
+        ///     of other scenes come back on their next load because the list of their consumed
+        ///     positions has been emptied;
+        ///   · a free enemy (en|...) dead here and not listed by the host is reanimated with its
+        ///     ORIGINAL id (ReanimateFreeEnemy), as in T17.
+        /// The adopted table replaces _announcedDeaths too, so if this machine is promoted to host
+        /// later its snapshot is the dead set it adopted. _announcedBirths and _pendingBirths are
+        /// NOT touched: T13 stays intact.
+        /// </summary>
+        private static void AdoptHostDeathTable()
+        {
+            HashSet<string> hostTable = new HashSet<string>(_joinSnapshotPeerDeaths);
+
+            int pendingBefore = _pendingDeaths.Count;
+            int announcedBefore = _announcedDeaths.Count;
+
+            // 1) WHICH LOCAL DEAD ENEMIES THE HOST SAYS ARE ALIVE. Collected BEFORE the memories
+            //    and the game's list are wiped: current-scene spawn points are brought back now,
+            //    the ones out of scene on their next load (their positions live in the list).
+            List<EnemySpawnPoint> revivePoints = new List<EnemySpawnPoint>();
+            List<Vector3> consumedBefore = ConsumedSpawnPositions();
+            EnemySpawnPoint[] points = UnityEngine.Object.FindObjectsOfType<EnemySpawnPoint>();
+            for (int i = 0; i < points.Length; i++)
+            {
+                EnemySpawnPoint point = points[i];
+                if (point == null)
+                    continue;
+
+                string pointId = BuildSpawnPointId(_scene, point);
+                if (string.IsNullOrEmpty(pointId) || hostTable.Contains(pointId))
+                    continue;
+
+                bool locallyDead = ContainsNear(consumedBefore, point.transform.position, SPAWN_POINT_MATCH) ||
+                                   _pendingDeaths.Contains(pointId) || _announcedDeaths.Contains(pointId);
+                if (locallyDead)
+                    revivePoints.Add(point);
+            }
+
+            List<string> reviveFree = new List<string>();
+            AddFreeDeathsNotIn(reviveFree, _pendingDeaths, hostTable);
+            AddFreeDeathsNotIn(reviveFree, _announcedDeaths, hostTable);
+            foreach (KeyValuePair<Enemy, string> pair in _enemyIds)
+            {
+                string freeId = pair.Value;
+                if (string.IsNullOrEmpty(freeId) || !freeId.StartsWith("en|", StringComparison.Ordinal))
+                    continue;
+                if (hostTable.Contains(freeId) || reviveFree.Contains(freeId))
+                    continue;
+
+                Enemy freeBody = pair.Key;
+                if (freeBody == null || freeBody.gameObject == null)
+                    continue;
+                if (freeBody.Status.Dead || freeBody.CurrentLife <= 0f || !freeBody.gameObject.activeSelf)
+                    reviveFree.Add(freeId);
+            }
+
+            // 2) THE ADOPTION PROPER: the joiner's own death table is GONE.
+            _pendingDeaths.Clear();
+            _announcedDeaths.Clear();
+
+            int clearedPositions = 0;
+            EnemySpawner spawner = Core.Logic != null ? Core.Logic.EnemySpawner : null;
+            if (spawner != null)
+            {
+                try
+                {
+                    FieldInfo field = typeof(EnemySpawner).GetField("consumedSpawns",
+                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    List<Vector3> consumed = field == null ? null : field.GetValue(spawner) as List<Vector3>;
+                    if (consumed != null)
+                    {
+                        clearedPositions = consumed.Count;
+                        consumed.Clear();
+                    }
+                }
+                catch (Exception e)
+                {
+                    ModLog.Error("[EnemyJoin] azzeramento dei consumedSpawns fallito: " + e.Message);
+                }
+            }
+
+            // 3) THE DEAD THE HOST DOES NOT LIST COME BACK — the T17 helpers, never Destroy.
+            int resurrected = 0;
+            for (int i = 0; i < revivePoints.Count; i++)
+            {
+                if (ResurrectSpawnPoint(revivePoints[i]))
+                {
+                    resurrected++;
+                    _killLogged.Remove(BuildSpawnPointId(_scene, revivePoints[i]));
+                }
+            }
+            for (int i = 0; i < reviveFree.Count; i++)
+            {
+                if (ReanimateFreeEnemy(reviveFree[i]))
+                {
+                    resurrected++;
+                    _killLogged.Remove(reviveFree[i]);
+                }
+            }
+
+            // 4) THE HOST'S TABLE IS APPLIED. Each of its deaths goes back through the standard
+            //    receiver: pending memory, the game's consumed list, the body taken down if it
+            //    was still alive here, and the T16 branch for an untracked id.
+            foreach (string id in hostTable)
+                ReceiveEnemyDeathGlobal(id);
+
+            // The adopted table IS the joiner's table now (see the method summary).
+            foreach (string id in hostTable)
+                _announcedDeaths.Add(id);
+
+            // T13 — births are not the death table: the client still tells the host about its own.
+            if (_announcedBirths.Count > 0)
+                SendOwnBirths();
+
+            // This complete frame has been consumed; the next join starts from a clean state.
+            _joinSnapshotPeerComplete = false;
+            _joinSnapshotPeerHasAuthority = false;
+            _joinSnapshotMineSent = false;
+            _joinSnapshotMyDeaths.Clear();
+            _joinSnapshotPeerDeaths.Clear();
+
+            ModLog.Info($"[EnemyJoin] adottata la tabella dell'host: {hostTable.Count} morti " +
+                        $"(azzerati consumedSpawns={clearedPositions}, in attesa {pendingBefore}->" +
+                        $"{_pendingDeaths.Count}, annunciate {announcedBefore}->{_announcedDeaths.Count}) · " +
+                        $"riportate in vita={resurrected} · nascite inviate={_announcedBirths.Count}");
+        }
+
+        /// <summary>T18 — the free-death ids (en|...) of <paramref name="source"/> that the host
+        /// table does not list: candidates for reanimation.</summary>
+        private static void AddFreeDeathsNotIn(List<string> target, HashSet<string> source, HashSet<string> hostTable)
+        {
+            foreach (string id in source)
+            {
+                if (!id.StartsWith("en|", StringComparison.Ordinal) || hostTable.Contains(id) || target.Contains(id))
+                    continue;
+                target.Add(id);
+            }
+        }
+
+        /// <summary>
         /// T17 — THE UNION OF THE TWO SNAPSHOTS. Runs once this machine has sent its own snapshot
         /// and the peer's end frame has arrived (whichever is last triggers it).
         ///
@@ -4736,6 +5053,7 @@ namespace Blasphemous.Multiplayer.Client
 
             _joinSnapshotPeerComplete = false;
             _joinSnapshotMineSent = false;
+            _joinSnapshotPeerHasAuthority = false;
 
             HashSet<string> authoritative = new HashSet<string>(_joinSnapshotMyDeaths);
             authoritative.UnionWith(_joinSnapshotPeerDeaths);
@@ -7380,11 +7698,14 @@ namespace Blasphemous.Multiplayer.Client
             // "jsnap|end" closes it: every plain death id received in between is part of the peer's
             // snapshot and is collected for the reconciliation (TryReconcileJoinSnapshot). Both are
             // recognised before every other branch: these strings are neither deaths nor ids.
+            // T18 — begin also forgets the authority marker of the previous frame; end hands the
+            // complete frame to OnJoinSnapshotComplete (adopt the host's table, or old union).
             if (enemyId == JoinSnapshotBegin)
             {
                 _joinSnapshotOpen = true;
                 _joinSnapshotPeerDeaths.Clear();
                 _joinSnapshotPeerComplete = false;
+                _joinSnapshotPeerHasAuthority = false;
                 return;
             }
 
@@ -7394,9 +7715,19 @@ namespace Blasphemous.Multiplayer.Client
                 {
                     _joinSnapshotOpen = false;
                     _joinSnapshotPeerComplete = true;
-                    TryReconcileJoinSnapshot();
+                    OnJoinSnapshotComplete();
                 }
 
+                return;
+            }
+
+            // T18 — THE HOST'S AUTHORITY MARKER. It is sent inside the host's frame and is a
+            // no-op string for an older build (see JoinSnapshotAuthority): an old client routes it
+            // to its birth branch and ignores it, a T18 joiner recognizes it here. It is neither a
+            // death nor an id: it must be consumed before the birth branch and the death memory.
+            if (enemyId == JoinSnapshotAuthority)
+            {
+                _joinSnapshotPeerHasAuthority = true;
                 return;
             }
 
@@ -7508,6 +7839,16 @@ namespace Blasphemous.Multiplayer.Client
             // is alive later is not the body that was announced as revealed.
             _pendingBirths.Remove(enemyId);
             MarkSpawnPointConsumed(enemyId);
+
+            // T18 — THE AUTHORITATIVE HOST KEEPS THE DEATH TABLE. A death announced by the joiner
+            // is a death the host must still remember when it is in ANOTHER scene: _pendingDeaths
+            // carries it to the enemy and the game's consumed list covers only the loaded scene,
+            // so the durable row goes into the host's table (_announcedDeaths) as well. Without
+            // this the host's snapshot would omit every death of a scene it is not standing in.
+            // The host's Prie-Dieu clears _announcedDeaths together with the consumed list
+            // (OnEnemiesRespawned), so the host's reset still empties the table for everyone.
+            if (IsHost && IsTwoPlayerSession())
+                _announcedDeaths.Add(enemyId);
 
             // T2-client - THE REPAIR DOES NOT DEPEND ON THIS MACHINE TRACKING THE ID.
             //
