@@ -88,6 +88,14 @@ namespace Blasphemous.Multiplayer.Client
             public float OwnerSince;
 
             /// <summary>
+            /// NU3 — when the AGGRO TARGET (<c>Enemy.Target</c>) last changed side, 0 = not decided
+            /// yet. This is the clock of the <c>AGGRO_HOLD_SECONDS</c> hysteresis, deliberately
+            /// separate from <c>OwnerSince</c>: owning the body and facing a player are two
+            /// decisions with two different questions and two different holds.
+            /// </summary>
+            public float TargetSince;
+
+            /// <summary>
             /// Facing as <c>EntityOrientation</c> (Right = 0, Left = 1). Changes go through
             /// <c>Entity.SetOrientation</c>, which also flips <c>SpriteRenderer.flipX</c>; without
             /// syncing it, the non-owner keeps facing the wrong way and its walk looks mirrored.
@@ -149,6 +157,19 @@ namespace Blasphemous.Multiplayer.Client
         /// zone keeps the owner stable while the two players are side by side.
         /// </summary>
         private const float OWNER_DISTANCE_MARGIN = 2.5f;
+
+        /// <summary>
+        /// NU3 — minimum time the AGGRO TARGET (<c>Enemy.Target</c>) stays on one player before it
+        /// may move to the other. The margin stops a flip on a tie; this stops a flip just because
+        /// the two distances crossed the margin: the challenger has to be clearly closer AND the
+        /// current target has to have been held.
+        ///
+        /// ⚠ 1.5 s is the coop-anything library default (actor-ownership.md rule 7, lessons.md
+        /// lesson 96), NOT a value measured in this game. It is a declared starting value: the
+        /// [Aggro] marker counts every real move so the session can measure it, and the constant
+        /// is here for the next session to tune. Do not present it as measured.
+        /// </summary>
+        private const float AGGRO_HOLD_SECONDS = 1.5f;
 
         private static readonly Dictionary<string, EnemyState> _lastSent = new Dictionary<string, EnemyState>();
 
@@ -2203,6 +2224,7 @@ namespace Blasphemous.Multiplayer.Client
             _deadReleaseLogged.Clear();
             _lifeDropLog.Clear();
             _bossOwnLogged.Clear();
+            _ownerClaimHeldLogged.Clear();
             _bossLifeZeroLogged.Clear();
             _frozenGravityScale.Clear();
             _frozenStateMachines.Clear();
@@ -3516,6 +3538,15 @@ namespace Blasphemous.Multiplayer.Client
                 if (!IsRemotePositionFresh(entry.Key))
                     continue;
 
+                // NU3 — a candidate is a player HERE and ABOVE GROUND. A fresh position from
+                // another cell is still a position, but not a candidate for this enemy (rule 2
+                // of actor-ownership). A dead player's position must not keep an enemy away
+                // from the living one either: the hold is for two players who can both take it.
+                if (!PlayerDeathSync.IsRemotePlayerKnownAlive(entry.Key))
+                    continue;
+                if (!IsRemotePlayerInMyScene(entry.Key))
+                    continue;
+
                 float d = Vector2.Distance(enemyPos, entry.Value);
                 if (d < nearestRemote)
                     nearestRemote = d;
@@ -3555,6 +3586,13 @@ namespace Blasphemous.Multiplayer.Client
             foreach (KeyValuePair<string, Vector2> entry in _remotePositions)
             {
                 if (!IsRemotePositionFresh(entry.Key))
+                    continue;
+
+                // NU3 — same candidate set as ShouldOwnByProximity: here, alive, fresh. The two
+                // predicates must stay mirrors or the margin becomes a one-sided bias.
+                if (!PlayerDeathSync.IsRemotePlayerKnownAlive(entry.Key))
+                    continue;
+                if (!IsRemotePlayerInMyScene(entry.Key))
                     continue;
 
                 float d = Vector2.Distance(enemyPos, entry.Value);
@@ -3598,6 +3636,62 @@ namespace Blasphemous.Multiplayer.Client
             foreach (PlayerStatus player in Main.Multiplayer.OtherPlayerManager.AllConnectedPlayers)
             {
                 if (player.CurrentScene == myScene)
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// NU3 — is the named other player HERE, in this machine's cell? The SCENE is what makes a
+        /// player a candidate for this enemy's target/ownership (actor-ownership rule 2): positions
+        /// travel across scenes, so a fresh coordinate from another room says nothing about who is
+        /// near enough to notice. Same predicate as <c>OtherPlayerInMyScene</c>, by name.
+        /// Conservative on any doubt: not found or unreadable ⇒ not a candidate.
+        /// </summary>
+        private static bool IsRemotePlayerInMyScene(string playerName)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(playerName))
+                    return false;
+
+                string myScene = Core.LevelManager.currentLevel == null
+                    ? null
+                    : Core.LevelManager.currentLevel.LevelName;
+
+                if (string.IsNullOrEmpty(myScene))
+                    return false;
+
+                if (Main.Multiplayer == null || Main.Multiplayer.OtherPlayerManager == null)
+                    return false;
+
+                foreach (PlayerStatus player in Main.Multiplayer.OtherPlayerManager.AllConnectedPlayers)
+                {
+                    if (player != null && player.Name == playerName)
+                        return player.CurrentScene == myScene;
+                }
+            }
+            catch (Exception)
+            {
+                // Conservative: "I cannot read the scene" is not evidence that they are here.
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// NU3 — is any other player in this cell and not down, whether or not their position is
+        /// fresh? Used for ONE thing only: keeping a proxy that is ALREADY the target while the
+        /// other player's position is briefly stale (positions are change-gated when standing
+        /// still). Being in another cell or dead is not a stale position: it ends the candidacy
+        /// at once, with no hold.
+        /// </summary>
+        private static bool AnyRemoteInMySceneAndAlive()
+        {
+            foreach (string name in _remotePositions.Keys)
+            {
+                if (PlayerDeathSync.IsRemotePlayerKnownAlive(name) && IsRemotePlayerInMyScene(name))
                     return true;
             }
 
@@ -4022,9 +4116,25 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
-        /// Points an OWNED enemy at whichever player is meaningfully closer, so its own AI can turn
-        /// and attack towards the other player. Runs only on the simulating machine; the position and
-        /// animation are already synced.
+        /// Points an OWNED enemy at the player it is actually facing, with HYSTERESIS (NU3). Runs
+        /// only on the simulating machine; position and animation are already synced.
+        ///
+        /// THE RULE, in three parts:
+        ///   1. CANDIDATES. The local player always; the other player only if HERE (same cell),
+        ///      alive and with a fresh position (actor-ownership rule 2). A fresh coordinate from
+        ///      another room is not a candidate: without this the enemy kept facing a proxy whose
+        ///      number came from a different cell.
+        ///   2. MARGIN. A challenger must be clearly closer, by OWNER_DISTANCE_MARGIN (2.5 u), the
+        ///      same dead zone ownership uses. This is the band f09febb added.
+        ///   3. HOLD. The current side must have been held for AGGRO_HOLD_SECONDS before it may
+        ///      move. The band alone was not hysteresis: it still returned to the local player the
+        ///      instant the remote was not 2.5 u closer, with no minimum dwell. Now a side change
+        ///      needs both the margin and the hold.
+        ///
+        /// Losing candidacy is not a challenge and has no hold: if the other player is in another
+        /// cell or down, the proxy stops being the target at once. If they are merely STALE while
+        /// still here and alive, a proxy that is already the target is kept (standing players are
+        /// change-gated and can be silent for more than REMOTE_POSITION_MAX_AGE).
         ///
         /// NOTE: it is false that "the other player takes damage through the game's local pipeline".
         /// Each machine damages its OWN Penitent; the only path across the two machines is the
@@ -4033,20 +4143,22 @@ namespace Blasphemous.Multiplayer.Client
         /// The proxy is positioned here, in the same pass, so the vision linecast tests a collider
         /// where the other player actually is.
         ///
-        /// ⚠ EXPERIMENTAL: the target now changes only with the same 2.5-unit margin the ownership
-        /// uses. A bare "who is nearer" wrote Target back and forth between the two players and made
-        /// the enemy spin. Revert with <c>git revert</c> of the commit that introduced this band if
-        /// the game shows enemies ignoring a player who has genuinely come closer.
+        /// HISTORY: f09febb added the 2.5 u band (PeerIsCloser) and was never played; its own note
+        /// said there was no range. The band was one-sided (it defaulted to local whenever the
+        /// remote was not meaningfully closer) and there was still no minimum dwell.
         /// </summary>
-        private static void ApplyAggroTarget(Enemy enemy, string id)
+        private static void ApplyAggroTarget(Enemy enemy, string id, EnemyState state)
         {
-            if (enemy == null || enemy.gameObject == null)
+            if (enemy == null || enemy.gameObject == null || state == null)
                 return;
 
             Penitent local = Core.Logic.Penitent;
             if (local == null)
                 return;
 
+            // THE CANDIDATE SET: nearest among the remote players that are here, alive and fresh.
+            float localDistance = Vector2.Distance(enemy.transform.position, local.transform.position);
+            float remoteDistance = float.MaxValue;
             Vector2 remotePos = Vector2.zero;
             bool hasRemote = false;
             foreach (KeyValuePair<string, Vector2> entry in _remotePositions)
@@ -4054,80 +4166,96 @@ namespace Blasphemous.Multiplayer.Client
                 if (!IsRemotePositionFresh(entry.Key))
                     continue;
 
-                // A DEAD PLAYER IS NOT A TARGET. A dead player stops sending positions, so their
-                // last one ages out of the freshness window - and the branch below then HOLDS the
-                // proxy where they fell. EnemyBehaviour.GetTarget returns whatever is in Enemy.Target
-                // without checking whether it is alive, and this mod is the only writer of Target.
-                // The predicate already existed and had no call site.
+                // A DEAD PLAYER IS NOT A TARGET (EnemyBehaviour.GetTarget returns whatever is in
+                // Enemy.Target without checking life), and a player in ANOTHER cell is not one
+                // either: their position is a real number, but about a place this enemy is not.
                 if (!PlayerDeathSync.IsRemotePlayerKnownAlive(entry.Key))
                     continue;
+                if (!IsRemotePlayerInMyScene(entry.Key))
+                    continue;
 
-                remotePos = entry.Value;
-                hasRemote = true;
-                break;
+                float d = Vector2.Distance(enemy.transform.position, entry.Value);
+                if (d < remoteDistance)
+                {
+                    remoteDistance = d;
+                    remotePos = entry.Value;
+                    hasRemote = true;
+                }
             }
+
+            // What the enemy is facing RIGHT NOW. The mod is the only writer of Target, so reading
+            // it is the ground truth (no separate state that could have gone stale).
+            bool currentRemote = _remoteTargetProxy != null && enemy.Target == _remoteTargetProxy;
+
+            // The first call for this record has no side to defend: the initial pick is immediate.
+            float heldFor = state.TargetSince <= 0f ? 0f : Time.time - state.TargetSince;
+            bool held = state.TargetSince <= 0f || heldFor >= AGGRO_HOLD_SECONDS;
+
+            // Same margin in BOTH directions: while the two distances are within 2.5 u of each
+            // other, neither player is "clearly closer" and the current target simply stays.
+            bool remoteClearlyCloser = hasRemote &&
+                                       remoteDistance + OWNER_DISTANCE_MARGIN < localDistance;
+            bool localClearlyCloser = hasRemote &&
+                                      localDistance + OWNER_DISTANCE_MARGIN < remoteDistance;
+            bool remoteHereAlive = hasRemote || AnyRemoteInMySceneAndAlive();
+
+            // No usable remote candidate with a fresh position, but the other player is HERE and
+            // alive: keep a proxy that is already the target (their position merely went stale).
+            // If they are gone (another cell) or down, the proxy is not a target any more.
+            bool wantedRemote = AggroWantsRemote(hasRemote, remoteClearlyCloser, localClearlyCloser,
+                                                 currentRemote, held, remoteHereAlive);
 
             GameObject wanted = local.gameObject;
-
-            if (hasRemote)
+            if (wantedRemote)
             {
                 GameObject proxy = RemoteTargetProxy();
-                proxy.transform.position = new Vector3(remotePos.x, remotePos.y, local.transform.position.z);
-
-                // ⚠ EXPERIMENTAL (see REFERTO-T14-V2-E-DESYNC.md §"③"): THE BAND IS BACK.
-                //
-                // This used to be a bare `remoteDistance < localDistance`. Two players a couple of
-                // units apart from each other are, from the enemy's point of view, at almost the
-                // same distance - and the two numbers are measured on this machine only, jog by a
-                // fraction every frame, and therefore swap places constantly. Every swap rewrote
-                // Enemy.Target, and EnemyBehaviour.LookAtTarget turns the sprite to whatever Target
-                // says (its own throttle is 0: a field that is never assigned), so the enemy turned
-                // towards one player and then the other, many times a second, with no relation to
-                // either player's aggro range - this method only asks "who is NEARER", it never
-                // asks "is anybody near enough to notice".
-                //
-                // The margin is not a new invention: it is OWNER_DISTANCE_MARGIN, 2.5 units, the
-                // same dead zone that already stops the two machines TRADING the enemy. Reusing the
-                // very same predicate (PeerIsCloser) keeps one number and one rule for both
-                // decisions, which is why this is small enough to be worth doing blind: the enemy
-                // keeps its target until the other player is MEANINGFULLY closer.
-                if (PeerIsCloser(enemy))
-                    wanted = proxy;
-            }
-            else if (_remoteTargetProxy != null && enemy.Target == _remoteTargetProxy && AnyRemoteTargetAlive())
-            {
-                // THE REMOTE IS ALREADY THIS ENEMY'S TARGET, AND THEIR POSITION HAS JUST GONE STALE.
-                // Their sender is change-gated, so a player standing still sends nothing, and the
-                // freshness window is only 0.3 s. Falling back to the local player there is what
-                // lost the remote the instant they stopped moving.
-                //
-                // The `Target == proxy` half is essential: this must ONLY preserve a decision that
-                // was already made. Forcing the proxy on every owned enemy flipped enemies onto the
-                // remote while they were fighting the LOCAL player.
-                wanted = _remoteTargetProxy;
+                if (hasRemote)
+                    proxy.transform.position = new Vector3(remotePos.x, remotePos.y, local.transform.position.z);
+                wanted = proxy;
             }
 
-            // Only write when it really changes: Target is a property, assigning it every pass would
-            // be a write per enemy per pass for nothing.
             if (enemy.Target != wanted)
+            {
+                // One line per REAL move: this is the measurement of "no flip" (count lines per
+                // enemy per second). The fields say which rule fired.
+                ModLog.Info($"[Aggro] {FullId(id)} {(currentRemote ? "altro" : "locale")}->" +
+                            $"{(wantedRemote ? "altro" : "locale")} t={Time.time:F1} " +
+                            $"dist_io={localDistance:F1} " +
+                            $"dist_altro={(hasRemote ? remoteDistance.ToString("F1", CultureInfo.InvariantCulture) : "n/d")} " +
+                            $"dopo={heldFor:F1}s tenuto={(held ? "si" : "no")} " +
+                            $"remoto={(hasRemote ? "candidato" : (AnyRemoteInMySceneAndAlive() ? "stantio-trattenuto" : "assente"))}");
+
                 enemy.Target = wanted;
+                state.TargetSince = Time.time;
+            }
+            else if (state.TargetSince <= 0f)
+            {
+                state.TargetSince = Time.time;
+            }
         }
 
         /// <summary>
-        /// True while at least one remote player is still worth facing - alive, that is. Gates the
-        /// "hold the proxy while the position is stale" branch: a dead player's position is stale BY
-        /// CONSTRUCTION (they stopped sending the moment they died), and without this the branch
-        /// held the proxy on their corpse forever.
+        /// NU3 — THE HYSTERESIS RULE, pure so it can be extracted and checked without the game.
+        /// The target moves to the other player only if (a) the other player is a usable candidate
+        /// with a fresh position, (b) is clearly closer by the margin, AND (c) the current side
+        /// has been held for the hold. The mirror case (back to the local player) has the same two
+        /// conditions. When the other player is not a candidate at all, candidacy loss is decided
+        /// WITHOUT hysteresis: a proxy already in use survives only while the other player is
+        /// still here and alive (stale position), never when they are in another cell or down.
         /// </summary>
-        private static bool AnyRemoteTargetAlive()
+        private static bool AggroWantsRemote(bool hasRemote, bool remoteClearlyCloser,
+                                             bool localClearlyCloser, bool currentRemote,
+                                             bool held, bool remoteHereAlive)
         {
-            foreach (string name in _remotePositions.Keys)
+            if (hasRemote)
             {
-                if (PlayerDeathSync.IsRemotePlayerKnownAlive(name))
-                    return true;
+                if (currentRemote)
+                    return !(localClearlyCloser && held);
+
+                return remoteClearlyCloser && held;
             }
 
-            return false;
+            return currentRemote && remoteHereAlive;
         }
 
         /// <summary>
@@ -5159,6 +5287,31 @@ namespace Blasphemous.Multiplayer.Client
         // [BossProp] — the boss ownership decision, one line per decision
         // ============================================================================================
 
+        /// <summary>
+        /// NU3 — first time per enemy that the HOST refused to let an in-flight peer claim overturn
+        /// its ownership during <c>OWNER_HOLD_SECONDS</c>. Without a marker the hold gate and "the
+        /// claim never arrived" would look identical in the log; one line per id is enough to show
+        /// the gate fired, and is bounded (one per enemy per session).
+        /// </summary>
+        private static readonly HashSet<string> _ownerClaimHeldLogged = new HashSet<string>();
+
+        private static void LogOwnershipClaimHeld(string id)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(id) || !_ownerClaimHeldLogged.Add(id))
+                    return;
+
+                ModLog.Info($"[OwnerHold] {FullId(id)} richiesta di proprieta' del peer ignorata: " +
+                            $"il padrone arbitro tiene il nemico durante il hold ({OWNER_HOLD_SECONDS:F1}s) " +
+                            $"t={Time.time:F1}");
+            }
+            catch (Exception)
+            {
+                // A marker must never stop the receive path.
+            }
+        }
+
         /// <summary>Last printed decision per id: <c>true</c> = owner is me, <c>false</c> = owner is the other.</summary>
         private static readonly Dictionary<string, bool> _bossOwnLogged = new Dictionary<string, bool>();
 
@@ -5760,7 +5913,7 @@ namespace Blasphemous.Multiplayer.Client
                     if (previous.OwnedByLocal)
                     {
                         ResumeEnemy(enemy);
-                        ApplyAggroTarget(enemy, id);
+                        ApplyAggroTarget(enemy, id, previous);
                     }
                     else if (!IsHost && !previous.OwnershipKnown)
                     {
@@ -5772,7 +5925,7 @@ namespace Blasphemous.Multiplayer.Client
 
                         AdoptLastKnownPosition(enemy, id);
                         ResumeEnemy(enemy);
-                        ApplyAggroTarget(enemy, id);
+                        ApplyAggroTarget(enemy, id, previous);
                     }
                     else
                     {
@@ -6090,36 +6243,67 @@ namespace Blasphemous.Multiplayer.Client
                 // 0.04/s; without it, 0.17/s (4x churn), and the windows where an enemy stood still
                 // next to a player went from 22% to 59-61% of engaged time. Removing a write because
                 // it "carries no information" ignores that its effect was on control flow.
-                if (claimState != null)
+                // NU3 — THE HOST IS THE ARBITER, AND THE HOLD APPLIES TO IT TOO.
+                //
+                // This write used to run on EVERY update the peer sent, and it also reset
+                // OwnerSince every time. Two defects in one place. (a) The arbiter's own decision
+                // was overwritten by the peer's already-in-flight claim: host takes the enemy at
+                // scene entry (proximity/fallback) -> the peer's self-heal update, sent before the
+                // host's token reached it, says "I own it" -> the host set OwnedByLocal=false and
+                // published the token back -> ... That is how the entry handover turned round
+                // three times in 0.15 s (measured, session 4: 2311 -> 2317/2318 -> 2324 -> 2327/2328
+                // -> 2333). (b) Refreshing OwnerSince at 20 Hz meant the host's OWNER_HOLD_SECONDS
+                // never elapsed while the peer kept sending: the host could never take back an
+                // enemy its own player had come closer to.
+                //
+                // During the hold the host's decision stands and the claim is counted, not acted
+                // on: the packet is also NOT applied (a host that owns the body must not pause it
+                // and replay its animation twenty times a second just because an older claim is
+                // still in flight). After the hold, a claim that is still arriving is applied as
+                // before: the peer is really simulating it, so this machine must stop.
+                bool deferredClaim = false;
+                if (claimState != null && claimState.OwnedByLocal)
                 {
-                    // If the record still said "mine", THIS packet is the moment the boss changed
-                    // hands: the life arriving from here on is the new owner's, and it must be
-                    // taken once (see AlignBossLife). The comparison must happen BEFORE the write,
-                    // because after it OwnedByLocal is false anyway.
-                    if (claimState.OwnedByLocal)
-                        ForgetBossLifeAlignment(claimState);
+                    bool hostMustKeep = IsHost && claimState.OwnerSince > 0f &&
+                                        Time.time - claimState.OwnerSince < OWNER_HOLD_SECONDS;
 
-                    claimState.OwnedByLocal = false;
-                    claimState.OwnerSince = Time.time;
+                    if (hostMustKeep)
+                    {
+                        deferredClaim = true;
+                        LogOwnershipClaimHeld(claimedId);
+                    }
+                    else
+                    {
+                        // If the record still said "mine", THIS packet is the moment the boss changed
+                        // hands: the life arriving from here on is the new owner's, and it must be
+                        // taken once (see AlignBossLife). The comparison must happen BEFORE the
+                        // write, because after it OwnedByLocal is false anyway.
+                        ForgetBossLifeAlignment(claimState);
+                        claimState.OwnedByLocal = false;
+                        claimState.OwnerSince = Time.time;
+                    }
                 }
 
-                PauseEnemy(enemy, "remote owns");
+                if (!deferredClaim)
+                {
+                    PauseEnemy(enemy, "remote owns");
 
-                // The state is still applied on the non-owner. PauseBehaviour leaves the Animator
-                // running, so idle/walk animate locally anyway, but anything the behaviour tree
-                // would have triggered - attacks, hurt, death - has to come from here. Deliberately
-                // narrow: only the state is forced, never the whole animation graph.
-                ApplyAnimation(enemy, animState, animTime);
-                // T3 — the Swimmer's visibility travels with the animation state: the state the
-                // owner is in (already synced by the line above) decides whether it is above
-                // ground or underground, and the puppet's sprite follows it. See
-                // ApplySwimmerVisibility.
-                ApplySwimmerVisibility(enemy, animState);
+                    // The state is still applied on the non-owner. PauseBehaviour leaves the Animator
+                    // running, so idle/walk animate locally anyway, but anything the behaviour tree
+                    // would have triggered - attacks, hurt, death - has to come from here. Deliberately
+                    // narrow: only the state is forced, never the whole animation graph.
+                    ApplyAnimation(enemy, animState, animTime);
+                    // T3 — the Swimmer's visibility travels with the animation state: the state the
+                    // owner is in (already synced by the line above) decides whether it is above
+                    // ground or underground, and the puppet's sprite follows it. See
+                    // ApplySwimmerVisibility.
+                    ApplySwimmerVisibility(enemy, animState);
 
-                // Facing is part of the state, not a decoration: the game only calls SetOrientation
-                // from the behaviour tree, which is paused here, so without this the enemy would
-                // keep facing the wrong way and its walk would look mirrored.
-                ApplyOrientation(enemy, orientation);
+                    // Facing is part of the state, not a decoration: the game only calls SetOrientation
+                    // from the behaviour tree, which is paused here, so without this the enemy would
+                    // keep facing the wrong way and its walk would look mirrored.
+                    ApplyOrientation(enemy, orientation);
+                }
             }
             else
             {
