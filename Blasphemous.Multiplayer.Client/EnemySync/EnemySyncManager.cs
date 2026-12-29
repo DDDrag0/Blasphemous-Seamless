@@ -5945,6 +5945,11 @@ namespace Blasphemous.Multiplayer.Client
             // begun killing this enemy".
             if (!enemy.Status.Dead)
             {
+                // T8 — the death-concluding neutral hit must not be swallowed by a hit that already
+                // took the area's single slot this frame (the relayed reaction-only hit of the same
+                // blow): see ClearDamageFrameSlot.
+                ClearDamageFrameSlot(enemy);
+
                 // Through the game's own damage entry point, so the hurt flash, the sound and - for
                 // the many types that set their DEATH trigger there - the death animation all
                 // follow the normal flow.
@@ -5984,6 +5989,28 @@ namespace Blasphemous.Multiplayer.Client
                 // path would otherwise leave switched off - see RestoreClimbableWall).
                 DeactivateDeadEnemy(enemy);
             }
+        }
+
+        /// <summary>
+        /// T8 — THE GAME ACCEPTS ONE HIT PER FRAME PER AREA. <c>EnemyDamageArea.TakeDamage</c> returns
+        /// at once when <c>accumDamage &gt; 0</c> (set by the first accepted hit, cleared in
+        /// <c>LateUpdate</c>). Since ⑤ the owner's last blow arrives on a puppet through two channels
+        /// in the SAME frame: the relayed reaction-only hit (amount 0) and the enemy's death
+        /// announcement (EnemyKill / EnemyDeathGlobal). The reaction-only hit occupies the frame slot,
+        /// so the mod's neutral concluding hit (<c>CurrentLife + 1</c>) is discarded by the game:
+        /// the life never reaches zero, <c>KillInstanteneously</c> never runs and <c>ENTITY_DEAD</c>
+        /// is never raised. Measured session 9, Drago, <c>-385|81</c> t=314.9: two
+        /// <c>[Danno] relay amount=15 … vitaPrima=14</c>, neither applied — the "double 15" is the
+        /// same symptom: the first conclusion path (EnemyKill) missed, so the second
+        /// (EnemyDeathGlobal → DestroyDeadEnemy → KillEnemyLocally) tried too.
+        /// Clearing the slot just before an AGREED-DEATH hit lets that hit be applied. It is done
+        /// only here: ordinary blows keep the game's one-hit-per-frame rule untouched.
+        /// </summary>
+        private static void ClearDamageFrameSlot(Enemy enemy)
+        {
+            EnemyDamageArea area = enemy == null ? null : enemy.EntityDamageArea as EnemyDamageArea;
+            if (area != null)
+                area.ClearAccumDamage();
         }
 
         /// <summary>
@@ -7263,6 +7290,10 @@ namespace Blasphemous.Multiplayer.Client
             // must still receive this, because this is the only thing that will start it.
             if (!enemy.Status.Dead)
             {
+                // T8 — same frame slot as KillEnemyLocally: a reaction-only relay hit of the same
+                // blow may already have taken the area's single hit of this frame.
+                ClearDamageFrameSlot(enemy);
+
                 // Neutral damage: this is the mod settling an agreed death, not a blow somebody struck.
                 ApplyDamage(enemy, enemy.CurrentLife + 1f, (byte)DamageArea.DamageType.Normal,
                             (byte)DamageArea.DamageElement.Normal, 0);
