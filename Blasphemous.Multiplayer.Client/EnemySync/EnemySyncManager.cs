@@ -6945,6 +6945,32 @@ namespace Blasphemous.Multiplayer.Client
                     // repaired the wall here, so a corpse whose id had already been forgotten
                     // stayed upright for the whole visit.
                     DestroyDeadEnemy(announcedUntracked);
+
+                    // T16 — THE ANNOUNCED ID MUST NOT KEEP A PLACE AT THE TABLE.
+                    //
+                    // The line above can leave an entry behind: ResolveEnemy falls back to the
+                    // spawn point for an id that is NOT tracked and, doing so, WRITES
+                    // _enemies[enemyId] = enemy. When the death had already been concluded by
+                    // the other channel (EnemyKill, which calls ForgetEnemy), this lookup
+                    // re-inserts that entry for an id no longer in _ids, and DestroyDeadEnemy
+                    // cannot take it out again: it asks IdOf(enemy), which scans _ids, finds
+                    // nothing, and therefore skips ForgetEnemy. The entry stays in _enemies as a
+                    // dead squatter on the spawn point's id.
+                    //
+                    // The consequence is T16. At the next bonfire RespawnDeadEnemies creates a
+                    // NEW enemy from that spawn point, the spawn point now has it as SpawnedEnemy,
+                    // but RegisterEnemy finds the authored id ALREADY TAKEN in _enemies and
+                    // refuses it. The free-id loop then gives the newcomer a dynamic
+                    // "en|scene|WalkingTomb_King(Clone)|x|y" that the peer does not have: two
+                    // different keys for the same enemy, one per machine, so the two copies are
+                    // simulated independently (measured: G2 builds en|...-386|111 from the
+                    // bonfire, Drago keeps sp|...|-386.00|115.00).
+                    //
+                    // Forgetting the announced id here removes the squatter and nothing else:
+                    // the body is already dead and already down, its id is gone from _ids (or is
+                    // about to be, through DestroyDeadEnemy), and the next registration from the
+                    // spawn point can take the authored id back.
+                    ForgetEnemy(enemyId);
                 }
                 else
                 {
