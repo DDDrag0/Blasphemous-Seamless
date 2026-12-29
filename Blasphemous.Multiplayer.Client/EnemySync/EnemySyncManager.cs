@@ -8463,5 +8463,48 @@ namespace Blasphemous.Multiplayer.Client
 
         /// <summary>Exceptions skipped by the send loop, for the probe line. Diagnostics only.</summary>
         public static int SyncLoopExceptions { get { return _syncLoopExceptions; } }
+
+        /// <summary>
+        /// T11 — the counters of the tables that can outlive a room, for every [Probe] line. T11's
+        /// symptom (memory growing over a long session) has no proof of a leak yet: these numbers,
+        /// sampled every two seconds next to the memory after a forced GC (managedMBgc), show WHICH
+        /// table grows, if any, long before a stall. Session-lived: _announcedDeaths, _pendingDeaths,
+        /// _pendingBirths, _announcedBirths. Scene-scoped (reset at every load, printed as a control):
+        /// _ids, _enemies, _enemyIds, and the game's consumedSpawns read with the same reflection the
+        /// join snapshot already uses. Read-only; a failed read prints n/d instead of inventing a
+        /// number.
+        /// </summary>
+        public static string ProbeCounters()
+        {
+            string consumed = "n/d";
+            try
+            {
+                EnemySpawner spawner = Core.Logic != null ? Core.Logic.EnemySpawner : null;
+                if (spawner == null)
+                {
+                    consumed = "0";
+                }
+                else
+                {
+                    FieldInfo field = typeof(EnemySpawner).GetField("consumedSpawns",
+                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    List<Vector3> list = field == null ? null : field.GetValue(spawner) as List<Vector3>;
+                    consumed = (list == null ? 0 : list.Count).ToString(CultureInfo.InvariantCulture);
+                }
+            }
+            catch
+            {
+                consumed = "n/d";
+            }
+
+            return "announcedDeaths=" + _announcedDeaths.Count.ToString(CultureInfo.InvariantCulture) +
+                   " pendingDeaths=" + _pendingDeaths.Count.ToString(CultureInfo.InvariantCulture) +
+                   " pendingBirths=" + _pendingBirths.Count.ToString(CultureInfo.InvariantCulture) +
+                   " announcedBirths=" + _announcedBirths.Count.ToString(CultureInfo.InvariantCulture) +
+                   " ids=" + _ids.Count.ToString(CultureInfo.InvariantCulture) +
+                   " enemies=" + _enemies.Count.ToString(CultureInfo.InvariantCulture) +
+                   " enemyIds=" + _enemyIds.Count.ToString(CultureInfo.InvariantCulture) +
+                   " consumedSpawns=" + consumed;
+        }
     }
 }

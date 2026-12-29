@@ -21,11 +21,22 @@ namespace Blasphemous.Multiplayer.Client
         /// <summary>Seconds between reports. Frequent enough to catch a stall, rare enough not to flood.</summary>
         private const float REPORT_INTERVAL = 2f;
 
+        /// <summary>
+        /// T11 — a full collection is expensive, so memory after a forced GC is measured once a minute,
+        /// not at every report. GC.GetTotalMemory(false) cannot tell garbage not yet collected from
+        /// memory actually held: only the forced figure can answer "is it a leak?".
+        /// </summary>
+        private const float GC_INTERVAL = 60f;
+
         private static readonly Stopwatch _syncTimer = new Stopwatch();
         private static readonly Stopwatch _lateTimer = new Stopwatch();
 
         private static float _timer;
         private static int _frames;
+
+        // Starts at the interval so the FIRST report is already a post-collection baseline.
+        private static float _gcTimer = GC_INTERVAL;
+        private static long _managedBytesAfterGc;
 
         // Peaks since the last report, so a single bad frame is not averaged away.
         private static float _worstFrameMs;
@@ -277,6 +288,16 @@ namespace Blasphemous.Multiplayer.Client
             int collectionsSince = collections - _lastCollectionCount;
             _lastCollectionCount = collections;
 
+            // T11 — first report gives the baseline, then a full collection once a minute. The pause
+            // it causes is periodic (about once every GC_INTERVAL seconds) and must not be read as
+            // the stall this probe is hunting.
+            _gcTimer += seconds;
+            if (_gcTimer >= GC_INTERVAL)
+            {
+                _gcTimer = 0f;
+                _managedBytesAfterGc = System.GC.GetTotalMemory(true);
+            }
+
             long managedBytes = System.GC.GetTotalMemory(false);
             int unhandled = Interlocked.CompareExchange(ref _unhandledExceptions, 0, 0);
 
@@ -284,11 +305,13 @@ namespace Blasphemous.Multiplayer.Client
                 $"[Probe] fps={fps:F1} frameMs_max={_worstFrameMs:F1} stalls100={_stalls} " +
                 $"syncMs_avg={_syncTicks / 10000.0 / _frames:F2} syncMs_max={_worstSyncMs:F1} " +
                 $"lateMs_max={_worstLateMs:F1} gc0={collectionsSince} managedMB={managedBytes / 1048576.0:F1} " +
+                $"managedMBgc={_managedBytesAfterGc / 1048576.0:F1} " +
                 $"animRestart={_restarts} animRepeat={_repeats} orientFlip={_orientFlips} " +
                 $"orientSkip={_orientFlipsSkipped} gameOrient={_gameOrientWrites} " +
                 $"gameOrientBurst={_gameOrientBurst} " +
                 $"exceptions={unhandled} loopExceptions={EnemySyncManager.SyncLoopExceptions} " +
-                $"connected={Main.Multiplayer.NetworkManager.IsConnected}");
+                $"connected={Main.Multiplayer.NetworkManager.IsConnected} " +
+                EnemySyncManager.ProbeCounters());
 
             ReportOrientationByEnemy();
             ReportAnimationsByEnemy();
