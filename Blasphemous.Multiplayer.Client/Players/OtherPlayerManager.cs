@@ -100,7 +100,7 @@ namespace Blasphemous.Multiplayer.Client.Players
                 }
                 else
                 {
-                    OtherPlayerScript player = FindActivePlayer(name);
+                    OtherPlayerScript player = FindActivePlayerQuietly(name);
                     if (player != null)
                         position = player.transform.position;
                     else
@@ -230,8 +230,15 @@ namespace Blasphemous.Multiplayer.Client.Players
 
         #region Active players
 
-        // Finds a specified player in the scene
-        public OtherPlayerScript FindActivePlayer(string name)
+        /// <summary>Names already warned about, so FindActivePlayer logs the miss once per absence.</summary>
+        private readonly HashSet<string> _missingActivePlayersReported = new HashSet<string>();
+
+        // Same search as FindActivePlayer, without the warning. For the per-frame polls (nametag
+        // position, corpse-follow target), where a missing avatar is an ordinary state - the peer is
+        // alive in another scene, or its object has not been recreated yet after a load - and was
+        // writing one warning per frame for the whole death window (T5: 719/669 lines in 6/11
+        // bursts, max 384/394).
+        internal OtherPlayerScript FindActivePlayerQuietly(string name)
         {
             // A destroyed Unity object is not C# null: reading .name on it throws, and this runs inside
             // the packet handler, where an exception prevents ProcessQueue from clearing its queue and
@@ -250,7 +257,23 @@ namespace Blasphemous.Multiplayer.Client.Players
                     return activePlayers[i];
             }
 
-            ModLog.Warn("Couldn't find active player: " + name);
+            return null;
+        }
+
+        // Finds a specified player in the scene
+        public OtherPlayerScript FindActivePlayer(string name)
+        {
+            OtherPlayerScript player = FindActivePlayerQuietly(name);
+            if (player != null)
+                return player;
+
+            // Misses are throttled per name per absence, like FindConnectedPlayer: the callers that
+            // run every frame already use the quiet search; a real miss still speaks once. The flag
+            // is cleared when the object is (re)created, so a later disappearance is reported again.
+            if (_missingActivePlayersReported.Add(name))
+                ModLog.Warn("Couldn't find active player: " + name +
+                            " (only once per name until it is created again)");
+
             return null;
         }
 
@@ -264,6 +287,7 @@ namespace Blasphemous.Multiplayer.Client.Players
             OtherPlayerScript activePlayer = playerObject.AddComponent<OtherPlayerScript>();
             activePlayer.SetupPlayer(player);
             activePlayers.Add(activePlayer);
+            _missingActivePlayersReported.Remove(name);
 
             // If in beginning room, add fake penitent controller
             if (Core.LevelManager.currentLevel.LevelName == "D17Z01S01")

@@ -649,13 +649,26 @@ namespace Blasphemous.Multiplayer.Client.Players
                 if (connected == null)
                     return null;
 
+                // Only players in THIS scene can have an active object to follow. The peer can be
+                // alive in another room (its CurrentScene says so) while this machine is dead: the
+                // lookup would find nothing on every frame, and the warning was what filled the log.
+                string myScene = null;
+                LevelManager levels = Core.LevelManager;
+                if (levels != null && levels.currentLevel != null)
+                    myScene = levels.currentLevel.LevelName;
+
                 for (int i = 0; i < connected.Count; i++)
                 {
                     PlayerStatus status = connected[i];
                     if (status == null || status.IsDead)
                         continue;
 
-                    OtherPlayerScript avatar = manager.FindActivePlayer(status.Name);
+                    if (!string.IsNullOrEmpty(myScene) && status.CurrentScene != myScene)
+                        continue; // in another scene: no shell to follow
+
+                    // Quiet: a peer in this scene whose shell is not created yet is an ordinary
+                    // state during a load, not something to warn about at 60 lines per second.
+                    OtherPlayerScript avatar = manager.FindActivePlayerQuietly(status.Name);
                     if (avatar == null || avatar.gameObject == null)
                         continue; // in another scene: no position to follow
 
