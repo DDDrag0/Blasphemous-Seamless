@@ -91,8 +91,25 @@ namespace Blasphemous.Multiplayer.Client
         /// </summary>
         private const float MIN_FORWARD_INTERVAL = 0.2f;
 
+        /// <summary>
+        /// NU10 — how far the FRESH remote position may be from the proxy and still be "the same blow".
+        /// The proxy is a BoxCollider2D 1.2 x 2.4 (half extents 0.6 / 1.2, half-diagonal 1.34 u):
+        /// a remote player whose centre is farther than 1.5 u from the proxy is outside its footprint,
+        /// so the blow landed on an object standing where the player is NOT. It is deliberately below
+        /// the 1.6-2.4 u band of the suspected colpi in session 15 and well below the 3.2-6.7 u of the
+        /// three demonstrated ingiusti.
+        /// </summary>
+        internal const float PROXY_PLAYER_TOLERANCE = 1.5f;
+
         /// <summary>Last forward time per enemy (key: enemy instance id).</summary>
         private static readonly Dictionary<int, float> _lastForward = new Dictionary<int, float>();
+
+        // NU10 — session totals, printed at shutdown next to the [ProxyGuard] tail: a hit discarded
+        // by the freshness/plausibility guard is counted instead of being lost, and the three
+        // numbers are the measure of the defect (inoltri) and of the guard (scartati / stantii).
+        private static int _forwarded;
+        private static int _discarded;
+        private static int _discardedStale;
 
         /// <summary>
         /// Last time a "not forwarded" / "not applied" line was written. Throttled because
@@ -150,6 +167,34 @@ namespace Blasphemous.Multiplayer.Client
                     return;
                 }
 
+                // NU10 — THE PROXY IS NOT THE PLAYER. The proxy is a collider that is repositioned ONLY
+                // when a locally owned enemy picks the remote as its aggro target (ApplyAggroTarget);
+                // when the target goes back to the local player the proxy stays where it was. An
+                // AttackArea hits by OVERLAP and ignores Enemy.Target, so the stale proxy keeps taking
+                // blows every AttackLapse and this method used to forward them to a remote player who
+                // was nowhere near. A hit is forwarded only when the remote position is FRESH and the
+                // proxy that the game hit actually stands on it (inside its own 1.2 x 2.4 footprint).
+                Vector2 remotePosition;
+                float remoteAge;
+                bool hasRemotePosition = EnemySyncManager.TryGetRemotePlayerPosition(
+                    peerName, out remotePosition, out remoteAge);
+
+                Vector2 proxyPosition;
+                bool hasProxyPosition = EnemySyncManager.TryGetRemoteTargetProxyPosition(out proxyPosition);
+
+                float proxyToRemote = hasRemotePosition && hasProxyPosition
+                    ? Vector2.Distance(proxyPosition, remotePosition)
+                    : float.MaxValue;
+
+                ProxyHitVerdict verdict = JudgeProxyHit(hasRemotePosition, remoteAge, proxyToRemote);
+                if (verdict != ProxyHitVerdict.Forward)
+                {
+                    RejectProxyHit(verdict, peerName, attacker,
+                        hasProxyPosition, proxyPosition, hasRemotePosition, remotePosition,
+                        remoteAge, proxyToRemote);
+                    return;
+                }
+
                 int key = attacker.GetInstanceID();
                 float last;
                 if (_lastForward.TryGetValue(key, out last) && Time.time - last < MIN_FORWARD_INTERVAL)
@@ -175,18 +220,102 @@ namespace Blasphemous.Multiplayer.Client
                 byte[] payload = BuildPayload(peerName, handle, hit);
 
                 Main.Multiplayer.NetworkManager.SendAttackPayload(payload);
+                _forwarded++;
 
                 ModLog.Info($"{Marker} ENEMY hit forwarded to peer: " +
                             $"enemy={(enemyId ?? "handle=" + handle.ToString("X8"))} " +
                             $"danno={amount:F0} tipo={hit.DamageType} elem={hit.DamageElement} " +
                             $"bandiere={FlagsFrom(hit):X4} a={peerName} " +
                             $"nemicoPos={Pos(attacker.transform.position)} " +
-                            $"proxyPos={ProxyPosition()} t={Tempo()}");
+                            $"proxyPos={ProxyPosition()} " +
+                            $"remotoPos={Pos(new Vector3(remotePosition.x, remotePosition.y, 0f))} " +
+                            $"eta={remoteAge.ToString("F2", CultureInfo.InvariantCulture)}s " +
+                            $"dist={proxyToRemote.ToString("F1", CultureInfo.InvariantCulture)}u " +
+                            $"t={Tempo()}");
             }
             catch (Exception e)
             {
                 ModLog.Error($"{Marker} forward failed ({e.GetType().Name}): {e.Message} - " +
                              "the hit was not applied here nor there");
+            }
+        }
+
+        /// <summary>
+        /// NU10 — the guard, pure so the method probe can extract and exercise it without the game.
+        /// <paramref name="hasPosition"/> says the remote player ever sent a position,
+        /// <paramref name="age"/> is how old that sample is (s) and
+        /// <paramref name="proxyToRemote"/> is the 2D distance between the proxy the game hit and
+        /// that sample (u). Missing or stale is not evidence about where the player is NOW; a proxy
+        /// farther than <see cref="PROXY_PLAYER_TOLERANCE"/> from a fresh sample is standing where the
+        /// player is not. Only the remaining case can be a real blow on the remote player.
+        /// </summary>
+        internal static ProxyHitVerdict JudgeProxyHit(bool hasPosition, float age, float proxyToRemote)
+        {
+            if (!hasPosition)
+                return ProxyHitVerdict.NoPosition;
+
+            if (age > EnemySyncManager.REMOTE_POSITION_MAX_AGE)
+                return ProxyHitVerdict.Stale;
+
+            if (proxyToRemote > PROXY_PLAYER_TOLERANCE)
+                return ProxyHitVerdict.Far;
+
+            return ProxyHitVerdict.Forward;
+        }
+
+        /// <summary>NU10 — what the forward guard decided about a hit landed on the proxy.</summary>
+        internal enum ProxyHitVerdict
+        {
+            Forward,
+            NoPosition,
+            Stale,
+            Far,
+        }
+
+        /// <summary>
+        /// NU10 — discards a stroke that is not plausibly the remote player's, and says WHY on one
+        /// line for every discard (not throttled: it is the measure of the guard). Carries the proxy
+        /// position, the fresh remote position and its age, as the test in gioco needs.
+        /// Never throws: a guard must not break the game's attack that was already diverted here.
+        /// </summary>
+        private static void RejectProxyHit(ProxyHitVerdict verdict, string peerName, Enemy attacker,
+            bool hasProxy, Vector2 proxyPosition, bool hasRemote, Vector2 remotePosition,
+            float age, float proxyToRemote)
+        {
+            try
+            {
+                _discarded++;
+                _discardedStale++;
+
+                string reason = verdict == ProxyHitVerdict.NoPosition
+                    ? "no remote position for the peer"
+                    : verdict == ProxyHitVerdict.Stale
+                        ? "remote position stale (older than " +
+                          EnemySyncManager.REMOTE_POSITION_MAX_AGE.ToString("F2", CultureInfo.InvariantCulture) + " s)"
+                        : "proxy is not on the fresh remote position";
+
+                string enemyId = null;
+                if (attacker != null)
+                    EnemySyncManager.TryGetEnemyId(attacker, out enemyId);
+
+                ModLog.Info($"{Marker} ENEMY hit NOT forwarded: {reason} a={peerName} " +
+                            $"enemy={(enemyId ?? "?")} " +
+                            $"proxyPos={(hasProxy ? Pos(new Vector3(proxyPosition.x, proxyPosition.y, 0f)) : "?")} " +
+                            $"remotoPos={(hasRemote ? Pos(new Vector3(remotePosition.x, remotePosition.y, 0f)) : "?")} " +
+                            $"eta={(hasRemote ? age.ToString("F2", CultureInfo.InvariantCulture) + "s" : "?")} " +
+                            $"dist={(hasProxy && hasRemote ? proxyToRemote.ToString("F1", CultureInfo.InvariantCulture) + "u" : "?")} " +
+                            $"t={Tempo()}");
+            }
+            catch (Exception e)
+            {
+                try
+                {
+                    ModLog.Error($"{Marker} reject line failed ({e.GetType().Name}): {e.Message} - " +
+                                 "the hit was discarded anyway");
+                }
+                catch
+                {
+                }
             }
         }
 
@@ -462,7 +591,20 @@ namespace Blasphemous.Multiplayer.Client
 
         private static void SkipForward(string why)
         {
+            _discarded++;
             LogSkip("not forwarded", why);
+        }
+
+        /// <summary>
+        /// NU10 — session total of the enemy→player channel: forwarded / discarded / discarded by the
+        /// freshness-and-footprint guard (missing position, stale position, or proxy away from the
+        /// fresh remote position). Printed at shutdown and in the sync summary, so a silent log is a
+        /// measured zero and not a missing instrumentation.
+        /// </summary>
+        internal static string Summary()
+        {
+            return $"dannoPeer: {_forwarded} inoltri, {_discarded} scartati, " +
+                   $"{_discardedStale} scartati per stantio";
         }
 
         private static void SkipApply(string why)

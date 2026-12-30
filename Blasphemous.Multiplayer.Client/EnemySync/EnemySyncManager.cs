@@ -1163,7 +1163,9 @@ namespace Blasphemous.Multiplayer.Client
         /// One-line health summary, surfaced by the "multiplayer sync" command. Built so the two
         /// machines can be compared: tracked/spawn point counts must match.
         /// The tail is the <c>[ProxyGuard]</c> rate-limit total (<c>proxyGuard: N ingressi,
-        /// M soppressi</c>): a suppressed line is counted here instead of being lost.
+        /// M soppressi</c>) followed by the NU10 enemy→player total (<c>dannoPeer: N inoltri,
+        /// M scartati, K scartati per stantio</c>): a suppressed or discarded line is counted here
+        /// instead of being lost.
         /// </summary>
         public static string Describe()
         {
@@ -1205,7 +1207,7 @@ namespace Blasphemous.Multiplayer.Client
                 _damageApplied,
                 _killsSent,
                 _lifeWritesDropped,
-                warning) + " | " + AttackAreaProxyGuard.Summary();
+                warning) + " | " + AttackAreaProxyGuard.Summary() + " | " + EnemyHitPeer.Summary();
         }
 
         /// <summary>Maps a damaged GameObject to its network handle. Used by the damage patch.</summary>
@@ -3943,6 +3945,29 @@ namespace Blasphemous.Multiplayer.Client
             }
         }
 
+        /// <summary>
+        /// NU10 — the proxy position as a vector, for the enemy→player guard. False when the proxy has
+        /// not been created yet: the game cannot have hit a proxy that does not exist.
+        /// Read-only: nothing is written and no method of the game is called.
+        /// </summary>
+        internal static bool TryGetRemoteTargetProxyPosition(out Vector2 position)
+        {
+            position = Vector2.zero;
+            try
+            {
+                if (_remoteTargetProxy == null)
+                    return false;
+
+                Vector3 p = _remoteTargetProxy.transform.position;
+                position = new Vector2(p.x, p.y);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         /// <summary>Marks a birth announcement on the enemy-death channel - the sixth prefix of the series.</summary>
         private const string BirthPrefix = "nato|";
 
@@ -4436,6 +4461,30 @@ namespace Blasphemous.Multiplayer.Client
         }
 
         /// <summary>
+        /// NU10 — the latest position received for the named remote player and its age in seconds.
+        /// True when a position exists; a missing timestamp is reported as an infinite age (stale),
+        /// the same conservative reading <see cref="IsRemotePositionFresh"/> uses. Read-only: it
+        /// feeds the forward guard without changing the ownership/aggro arbitration.
+        /// </summary>
+        internal static bool TryGetRemotePlayerPosition(string playerName, out Vector2 position, out float age)
+        {
+            position = Vector2.zero;
+            age = float.MaxValue;
+
+            if (string.IsNullOrEmpty(playerName))
+                return false;
+
+            if (!_remotePositions.TryGetValue(playerName, out position))
+                return false;
+
+            float at;
+            if (_remotePositionsAt.TryGetValue(playerName, out at))
+                age = Mathf.Max(0f, Time.time - at);
+
+            return true;
+        }
+
+        /// <summary>
         /// How old a remote player's position may be before the ownership rule stops trusting it.
         ///
         /// The rule compares two distances, and only one of them is measured locally. The remote one
@@ -4445,7 +4494,7 @@ namespace Blasphemous.Multiplayer.Client
         /// falls back to "keep it here", same conservative behaviour as for a player it cannot
         /// locate.
         /// </summary>
-        private const float REMOTE_POSITION_MAX_AGE = 0.3f;
+        internal const float REMOTE_POSITION_MAX_AGE = 0.3f;
 
         /// <summary>
         /// Eases every enemy this machine does NOT own towards its last received snapshot. Owned

@@ -122,6 +122,10 @@ public class Multiplayer : BlasMod, ISlotPersistentMod<MultiplayerSlotData>, IGl
         // rate limit did NOT write are still counted, so a shorter log is not a lost measurement.
         try { ModLog.Info("[ProxyGuard] " + AttackAreaProxyGuard.Summary()); } catch { }
 
+        // NU10: the enemy→player totals. "scartati per stantio" is the guard: a hit on a proxy that
+        // is not standing on the fresh remote position was not forwarded (see EnemyHitPeer.Forward).
+        try { ModLog.Info("[DannoPeer] " + EnemyHitPeer.Summary()); } catch { }
+
         // Same reason for NU1: the [Vaso] marker is rate-limited per enemy, so the suppressions it
         // stood for are counted here. Zero is a result too - it says no puppet threw this session.
         try { ModLog.Info("[Vaso] " + VasoGuard.Summary()); } catch { }
